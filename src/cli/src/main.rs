@@ -14,29 +14,416 @@ use clap::ArgGroup;
 use clap::SubCommand;
 use clap::{crate_version, App, Arg};
 use cwl_lib::CloudWatchLogsActorHandle;
+use cwl_lib::CloudWatchLogsError;
 use cwl_lib::CloudWatchLogsImpl;
+use cwl_lib::LogGroupSelectionError;
+use format_cwl_log_event::FilteredLogEvent;
 use fuse::create_file_tree_for_time_range;
-use fuser::consts::FOPEN_DIRECT_IO;
+use fuse::LineBuffer;
+use fuser::consts::{FOPEN_DIRECT_IO, FOPEN_NONSEEKABLE};
+use fuser::ReplyEmpty;
 use fuser::ReplyOpen;
 use fuser::{
     FileAttr, FileType, Filesystem, MountOption, ReplyAttr, ReplyData, ReplyDirectory, ReplyEntry, Request,
 };
 use libc::ENOENT;
 use std::cmp::min;
+use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::io::Cursor;
 use std::io::Read;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::runtime::Handle;
+use tokio::sync::mpsc;
+use tokio::task::AbortHandle;
 use tracing::Level;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 use tracing_subscriber::FmtSubscriber;
 
 const TTL: std::time::Duration = std::time::Duration::from_secs(1); // 1 second
 const FMODE_EXEC: i32 = 0x20;
 const EMPTY_BUFFER: [u8; 0] = [];
+
+/// File handles for live tail sessions start here so they never collide with the fixed handle (10) that
+/// time range files use.
+const FIRST_TAIL_FH: u64 = 1000;
+
+/// Maximum number of events moved from the channel to the line buffer per wakeup of a reader.
+const MAX_EVENTS_PER_WAKEUP: usize = 1024;
+
+/// Capacity of the channel between the live tail task and readers.
+const TAIL_CHANNEL_CAPACITY: usize = 256;
+
+/// How often a blocked tail read checks whether its reader was killed.
+const TAIL_KILL_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// How many consecutive checks (one `TAIL_KILL_CHECK_INTERVAL` apart) must see SIGKILL pending, on the same
+/// process identity, before a blocked read is answered with EINTR.
+const KILL_CONFIRMATIONS: u32 = 2;
+
+/// Maximum time a tail handle may sit unread after `open` before it is considered orphaned. fuser 0.9.1
+/// only logs a failed `reply.opened`, so an open the kernel abandoned (killed opener) is never released.
+const TAIL_ORPHAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Default for `--max-tail-sessions`.
+const DEFAULT_MAX_TAIL_SESSIONS: usize = 8;
+
+/// Whether a /proc/<tid>/status text has SIGKILL pending (thread or process wide).
+fn status_has_sigkill_pending(status: &str) -> bool {
+    let sigkill_bit = 1u64 << (libc::SIGKILL - 1);
+    status.lines().any(|line| {
+        let mask = line
+            .strip_prefix("SigPnd:")
+            .or_else(|| line.strip_prefix("ShdPnd:"));
+        mask.and_then(|m| u64::from_str_radix(m.trim(), 16).ok())
+            .map_or(false, |m| m & sigkill_bit != 0)
+    })
+}
+
+/// The `Name:` and `Tgid:` lines of a /proc status text; used to notice that two reads of the same /proc
+/// path did not describe the same process.
+fn status_identity(status: &str) -> (Option<&str>, Option<&str>) {
+    let field = |key: &str| status.lines().find_map(|l| l.strip_prefix(key)).map(|v| v.trim());
+    (field("Name:"), field("Tgid:"))
+}
+
+/// Decides when a blocked tail reader has been killed. fuser 0.9 does not support FUSE_INTERRUPT, and the
+/// kernel waits uninterruptibly for an answer to a read already sent to us, so a killed reader (e.g. ctrl-c
+/// on `tail -f`) would hang until the next log event unless we notice and reply ourselves.
+///
+/// Caveat: `req.pid()` is a pid in the namespace of the reader, while /proc is that of this daemon. If they
+/// differ (container with its own pid namespace, or a /proc mounted from another namespace) the tid may
+/// name an unrelated process. A missing entry is treated as alive. To limit false positives, SIGKILL must be
+/// pending on the same `Name`/`Tgid` in `KILL_CONFIRMATIONS` consecutive checks one interval apart; an
+/// unrelated process that just happens to be dying is unlikely to line up, but this is not a proof.
+#[derive(Debug, Default)]
+struct KillWatch {
+    streak: u32,
+    identity: Option<(String, String)>,
+}
+
+impl KillWatch {
+    /// Feed one observation (`None` when the status could not be read). True when the reader is deemed killed.
+    fn observe(&mut self, status: Option<&str>) -> bool {
+        let status = match status {
+            Some(status) if status_has_sigkill_pending(status) => status,
+            _ => {
+                self.streak = 0;
+                self.identity = None;
+                return false;
+            }
+        };
+        let (name, tgid) = status_identity(status);
+        let identity = (name.unwrap_or("").to_string(), tgid.unwrap_or("").to_string());
+        if self.identity.as_ref() == Some(&identity) {
+            self.streak += 1;
+        } else {
+            self.streak = 1;
+            self.identity = Some(identity);
+        }
+        self.streak >= KILL_CONFIRMATIONS
+    }
+}
+
+fn read_proc_status(tid: u32) -> Option<String> {
+    std::fs::read_to_string(format!("/proc/{}/status", tid)).ok()
+}
+
+/// Whether a session has been read from, and whether the orphan reaper took it. Both transitions go
+/// through `&mut self`, and the session map lock is held for each, so the claim/reap decision is atomic:
+/// either a read claims the session first (the reaper then skips it) or the reaper wins and the read finds
+/// the session unusable (`EBADF`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SessionClaim {
+    Unclaimed,
+    /// A read has started (a blocked read counts as a read).
+    Claimed,
+    /// The reaper decided to close the session.
+    Reaped,
+}
+
+impl SessionClaim {
+    /// Called by a read. False if the reaper already took the session.
+    fn try_claim(&mut self) -> bool {
+        match self {
+            SessionClaim::Reaped => false,
+            _ => {
+                *self = SessionClaim::Claimed;
+                true
+            }
+        }
+    }
+
+    /// Called by the reaper. True if the session was never read from and `age` since open reached `timeout`.
+    fn try_reap(&mut self, age: std::time::Duration, timeout: std::time::Duration) -> bool {
+        if *self == SessionClaim::Unclaimed && age >= timeout {
+            *self = SessionClaim::Reaped;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Accounting for concurrent tail sessions.
+#[derive(Debug)]
+struct TailSlots {
+    max: usize,
+    used: usize,
+}
+
+impl TailSlots {
+    fn new(max: usize) -> Self {
+        Self { max, used: 0 }
+    }
+
+    fn try_acquire(&mut self) -> bool {
+        if self.used < self.max {
+            self.used += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn release(&mut self) {
+        self.used = self.used.saturating_sub(1);
+    }
+}
+
+/// A held tail slot, freed on drop so no error path or abort can leak it.
+struct SlotPermit(Arc<std::sync::Mutex<TailSlots>>);
+
+impl SlotPermit {
+    fn acquire(slots: &Arc<std::sync::Mutex<TailSlots>>) -> Option<Self> {
+        let mut guard = slots.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.try_acquire() {
+            Some(Self(Arc::clone(slots)))
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for SlotPermit {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).release();
+    }
+}
+
+/// Build the attributes for a file in the file tree.
+fn file_attr(file: &fuse::File, uid: u32, gid: u32) -> FileAttr {
+    let (size, blocks, kind, perm, nlink, mtime) = match file.file_type {
+        fuse::FileType::Directory => (0, 0, FileType::Directory, 0o777, 2, UNIX_EPOCH),
+        fuse::FileType::File(_) => (i32::MAX as u64, 1, FileType::RegularFile, 0o777, 1, UNIX_EPOCH),
+        // The tail file is an endless stream, so it has no size and is read only.
+        fuse::FileType::Tail => (0, 0, FileType::RegularFile, 0o444, 1, SystemTime::now()),
+    };
+    FileAttr {
+        ino: file.inode,
+        size,
+        blocks,
+        atime: UNIX_EPOCH, // 1970-01-01 00:00:00
+        mtime,
+        ctime: UNIX_EPOCH,
+        crtime: UNIX_EPOCH,
+        kind,
+        perm,
+        nlink,
+        uid,
+        gid,
+        rdev: 0,
+        flags: 0,
+        blksize: 512,
+    }
+}
+
+fn fuse_kind(file_type: &fuse::FileType) -> FileType {
+    match file_type {
+        fuse::FileType::Directory => FileType::Directory,
+        fuse::FileType::File(_) | fuse::FileType::Tail => FileType::RegularFile,
+    }
+}
+
+/// errno to reply with when the log groups cannot be live tailed.
+fn errno_for_selection_error(err: &LogGroupSelectionError) -> i32 {
+    match err {
+        LogGroupSelectionError::NoneMatched => libc::ENOENT,
+        LogGroupSelectionError::TooMany(_) => libc::E2BIG,
+    }
+}
+
+/// Why opening the tail file failed.
+enum TailOpenError {
+    Selection(LogGroupSelectionError),
+    Aws(String),
+}
+
+/// Resolve the `(name, arn)` pairs to live tail. An exact name uses a server side prefix lookup instead of
+/// listing the account; a filter is an unanchored regular expression matched against every log group name.
+async fn resolve_log_groups(
+    cwl: &CloudWatchLogsImpl,
+    log_group_name: Option<&str>,
+    log_group_filter: Option<&str>,
+) -> Result<Vec<(String, String)>, TailOpenError> {
+    let groups = match (log_group_name, log_group_filter) {
+        (Some(name), _) => cwl.get_log_groups_by_exact_name(name).await,
+        (None, Some(filter)) => {
+            let matcher = regexes::LogGroupNameMatcher::new(filter);
+            cwl.get_log_groups().await.map(|groups| {
+                groups
+                    .into_iter()
+                    .filter(|(name, _)| matcher.is_match(name))
+                    .collect()
+            })
+        }
+        (None, None) => Ok(vec![]),
+    }
+    .map_err(|e| TailOpenError::Aws(cwl_lib::error_chain(&e)))?;
+    cwl_lib::check_log_group_count(groups.len()).map_err(TailOpenError::Selection)?;
+    Ok(groups)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TailEnd {
+    Eof,
+    Error,
+}
+
+/// How the tail task ended, shared between the task and readers. It is only ever set, never taken, so
+/// every later read still sees it.
+type SharedTailEnd = Arc<std::sync::Mutex<Option<TailEnd>>>;
+
+fn read_end(end: &SharedTailEnd) -> Option<TailEnd> {
+    *end.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn tail_end_for_result(res: &Result<(), CloudWatchLogsError>) -> TailEnd {
+    match res {
+        Ok(()) => TailEnd::Eof,
+        Err(_) => TailEnd::Error,
+    }
+}
+
+/// Records how the tail task ended before its channel sender is dropped, so a reader that sees the channel
+/// close always finds the end state. Dropping it unfinished means the task was aborted (`Eof`) or panicked
+/// (`Error`).
+struct TailEndGuard {
+    end: SharedTailEnd,
+    finished: bool,
+    _tx: mpsc::Sender<FilteredLogEvent>,
+}
+
+impl TailEndGuard {
+    fn set(&mut self, end: TailEnd) {
+        *self.end.lock().unwrap_or_else(|p| p.into_inner()) = Some(end);
+        self.finished = true;
+    }
+}
+
+impl Drop for TailEndGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            let end = if std::thread::panicking() {
+                error!("live tail task panicked");
+                TailEnd::Error
+            } else {
+                debug!("live tail task cancelled");
+                TailEnd::Eof
+            };
+            *self.end.lock().unwrap_or_else(|p| p.into_inner()) = Some(end);
+        }
+    }
+}
+
+/// Run the tail future, recording its outcome in `end` before `tx` is released.
+async fn run_tail_task<F>(fut: F, end: SharedTailEnd, tx: mpsc::Sender<FilteredLogEvent>)
+where
+    F: std::future::Future<Output = Result<(), CloudWatchLogsError>>,
+{
+    let mut guard = TailEndGuard {
+        end,
+        finished: false,
+        _tx: tx,
+    };
+    let res = fut.await;
+    if let Err(err) = &res {
+        error!("live tail failed: {}", cwl_lib::error_chain(err));
+    }
+    guard.set(tail_end_for_result(&res));
+}
+
+struct TailSessionState {
+    rx: mpsc::Receiver<FilteredLogEvent>,
+    buffer: LineBuffer,
+    end: SharedTailEnd,
+}
+
+/// One open file handle of the tail file. Dropping it stops the live tail stream and its reaper timer and
+/// frees its slot.
+struct TailSession {
+    state: Arc<tokio::sync::Mutex<TailSessionState>>,
+    abort: AbortHandle,
+    /// The pending orphan reaper task, cancelled when the session goes away.
+    reaper_abort: AbortHandle,
+    /// Changed only while holding the session map lock. A session never read from is reaped after
+    /// `TAIL_ORPHAN_TIMEOUT`.
+    claim: SessionClaim,
+    _permit: SlotPermit,
+}
+
+impl Drop for TailSession {
+    fn drop(&mut self) {
+        self.abort.abort();
+        self.reaper_abort.abort();
+    }
+}
+
+type TailSessions = Arc<std::sync::Mutex<HashMap<u64, TailSession>>>;
+
+fn lock_sessions(sessions: &TailSessions) -> std::sync::MutexGuard<'_, HashMap<u64, TailSession>> {
+    sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Wait until at least one formatted line is available and return as many whole lines as fit in `size`.
+/// Returns an empty vector only at end of stream; `Err` is an errno. Reads on one handle are serialized
+/// by the state mutex. Cancel safe up to the point it returns: lines are moved from the channel into the
+/// session buffer, and the only awaits are the lock and `recv`. A caller that cannot deliver the returned
+/// bytes should put them back with `LineBuffer::restore`.
+async fn read_tail(
+    state: Arc<tokio::sync::Mutex<TailSessionState>>,
+    formatter: format_cwl_log_event::LogFormatter,
+    size: usize,
+) -> Result<Vec<u8>, i32> {
+    let mut guard = state.lock().await;
+    let st = &mut *guard;
+    loop {
+        if !st.buffer.is_empty() {
+            return Ok(st.buffer.take_chunk(size));
+        }
+        match st.rx.recv().await {
+            Some(event) => {
+                st.buffer.push_line(&formatter.format(event));
+                for _ in 0..MAX_EVENTS_PER_WAKEUP {
+                    match st.rx.try_recv() {
+                        Ok(event) => st.buffer.push_line(&formatter.format(event)),
+                        Err(_) => break,
+                    }
+                }
+            }
+            // The channel is closed, which happens only after the task recorded how it ended.
+            None => {
+                return match read_end(&st.end) {
+                    Some(TailEnd::Error) => Err(libc::EIO),
+                    _ => Ok(vec![]),
+                }
+            }
+        }
+    }
+}
 
 pub async fn prepare_file_tree(_cwl: &CloudWatchLogsImpl) -> fuse::FileTree {
     let end_time = Utc::now();
@@ -56,6 +443,11 @@ pub async fn prepare_file_tree(_cwl: &CloudWatchLogsImpl) -> fuse::FileTree {
 struct HelloFS {
     handle: Arc<Handle>,
     cwl_actor_handle: Arc<CloudWatchLogsActorHandle>,
+    cwl: CloudWatchLogsImpl,
+    tail_filter_pattern: Option<String>,
+    tail_sessions: TailSessions,
+    next_tail_fh: Arc<AtomicU64>,
+    tail_slots: Arc<std::sync::Mutex<TailSlots>>,
 
     // Must use direct I/O for open files because we do not know how large files are before we do a network call,
     // and we don't want to have to know the file size before opening a file. This bypasses the OS page cache.
@@ -77,19 +469,124 @@ impl HelloFS {
         log_group_filter: Option<&str>,
         file_tree: Arc<fuse::FileTree>,
         formatter: format_cwl_log_event::LogFormatter,
+        tail_filter_pattern: Option<&str>,
+        max_tail_sessions: usize,
     ) -> Self {
         let direct_io = true;
-        let cwl_actor_handle = Arc::new(CloudWatchLogsActorHandle::new(cwl));
+        let cwl_actor_handle = Arc::new(CloudWatchLogsActorHandle::new(cwl.clone()));
 
         Self {
             handle: Arc::new(handle),
             cwl_actor_handle,
+            cwl,
+            tail_filter_pattern: tail_filter_pattern.map(|s| s.to_string()),
+            tail_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            next_tail_fh: Arc::new(AtomicU64::new(FIRST_TAIL_FH)),
+            tail_slots: Arc::new(std::sync::Mutex::new(TailSlots::new(max_tail_sessions))),
             direct_io,
             log_group_name: log_group_name.map(|s| s.to_string()),
             log_group_filter: log_group_filter.map(|s| s.to_string()),
             file_tree,
             formatter,
         }
+    }
+}
+
+impl HelloFS {
+    /// Open the tail file: resolve log groups and start a live tail session without blocking the FUSE thread.
+    fn open_tail(&self, reply: ReplyOpen) {
+        let permit = match SlotPermit::acquire(&self.tail_slots) {
+            Some(permit) => permit,
+            None => {
+                error!(
+                    "live tail: refusing to open `tail`, the limit of {} concurrent tail sessions (--max-tail-sessions) is reached",
+                    self.tail_slots.lock().unwrap_or_else(|p| p.into_inner()).max
+                );
+                reply.error(libc::EBUSY);
+                return;
+            }
+        };
+        let cwl = self.cwl.clone();
+        let log_group_name = self.log_group_name.clone();
+        let log_group_filter = self.log_group_filter.clone();
+        let filter_pattern = self.tail_filter_pattern.clone();
+        let sessions = Arc::clone(&self.tail_sessions);
+        let fh = self.next_tail_fh.fetch_add(1, Ordering::SeqCst);
+        self.handle.spawn(async move {
+            let groups =
+                match resolve_log_groups(&cwl, log_group_name.as_deref(), log_group_filter.as_deref()).await {
+                    Ok(groups) => groups,
+                    Err(TailOpenError::Selection(err)) => {
+                        match err {
+                            LogGroupSelectionError::NoneMatched => {
+                                error!("live tail: no log groups match the --log-group-name/--log-group-filter")
+                            }
+                            LogGroupSelectionError::TooMany(n) => error!(
+                                "live tail: {} log groups match but live tail supports at most {}; narrow the filter",
+                                n,
+                                cwl_lib::MAX_LIVE_TAIL_LOG_GROUPS
+                            ),
+                        }
+                        reply.error(errno_for_selection_error(&err));
+                        return;
+                    }
+                    Err(TailOpenError::Aws(msg)) => {
+                        error!("live tail: failed to look up log groups: {}", msg);
+                        reply.error(libc::EIO);
+                        return;
+                    }
+                };
+            info!(
+                "starting live tail (fh {}) for log groups: {:?}",
+                fh,
+                groups.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>()
+            );
+            let (tx, rx) = mpsc::channel(TAIL_CHANNEL_CAPACITY);
+            let end: SharedTailEnd = Arc::new(std::sync::Mutex::new(None));
+            let task = tokio::spawn(run_tail_task(
+                {
+                    let tx = tx.clone();
+                    async move { cwl.tail_log_events(groups, filter_pattern, tx).await }
+                },
+                Arc::clone(&end),
+                tx,
+            ));
+            let abort = task.abort_handle();
+            let state = Arc::new(tokio::sync::Mutex::new(TailSessionState {
+                rx,
+                buffer: LineBuffer::new(),
+                end,
+            }));
+            // fuser 0.9.1 ignores a failed `reply.opened` (opener killed), so no release would ever
+            // arrive. Reap the session if nothing reads from it in time. The decision is made under the
+            // session map lock, the same lock `read` claims under. The timer is cancelled with the session.
+            let opened_at = std::time::Instant::now();
+            let reaper = {
+                let sessions = Arc::clone(&sessions);
+                tokio::spawn(async move {
+                    tokio::time::sleep(TAIL_ORPHAN_TIMEOUT).await;
+                    let mut map = lock_sessions(&sessions);
+                    let reap = map
+                        .get_mut(&fh)
+                        .map_or(false, |s| s.claim.try_reap(opened_at.elapsed(), TAIL_ORPHAN_TIMEOUT));
+                    if reap {
+                        warn!("tail session {} was never read from; closing it", fh);
+                        map.remove(&fh);
+                    }
+                })
+            };
+            lock_sessions(&sessions).insert(
+                fh,
+                TailSession {
+                    state,
+                    abort,
+                    reaper_abort: reaper.abort_handle(),
+                    claim: SessionClaim::Unclaimed,
+                    _permit: permit,
+                },
+            );
+            reply.opened(fh, FOPEN_DIRECT_IO | FOPEN_NONSEEKABLE);
+        });
     }
 }
 
@@ -103,42 +600,7 @@ impl Filesystem for HelloFS {
             return;
         }
         let child = child.unwrap();
-        reply.entry(
-            &TTL,
-            &FileAttr {
-                ino: child.file.inode,
-                size: match child.file.file_type {
-                    fuse::FileType::Directory => 0,
-                    fuse::FileType::File(_) => i32::MAX as u64,
-                },
-                blocks: match child.file.file_type {
-                    fuse::FileType::Directory => 0,
-                    fuse::FileType::File(_) => 1,
-                },
-                atime: UNIX_EPOCH, // 1970-01-01 00:00:00
-                mtime: UNIX_EPOCH,
-                ctime: UNIX_EPOCH,
-                crtime: UNIX_EPOCH,
-                kind: match child.file.file_type {
-                    fuse::FileType::Directory => FileType::Directory,
-                    fuse::FileType::File(_) => FileType::RegularFile,
-                },
-                perm: match child.file.file_type {
-                    fuse::FileType::Directory => 0o777,
-                    fuse::FileType::File(_) => 0o777,
-                },
-                nlink: match child.file.file_type {
-                    fuse::FileType::Directory => 2,
-                    fuse::FileType::File(_) => 1,
-                },
-                uid: req.uid(),
-                gid: req.gid(),
-                rdev: 0,
-                flags: 0,
-                blksize: 512,
-            },
-            0,
-        );
+        reply.entry(&TTL, &file_attr(child.file, req.uid(), req.gid()), 0);
     }
 
     fn getattr(&mut self, req: &Request, ino: u64, reply: ReplyAttr) {
@@ -150,59 +612,19 @@ impl Filesystem for HelloFS {
         }
         let file = file.unwrap();
         match &file.file.file_type {
-            fuse::FileType::Directory => {}
+            fuse::FileType::Directory | fuse::FileType::Tail => {}
             fuse::FileType::File(_info) => {
                 debug!("file: {:?}", file.file);
             }
         }
-        reply.attr(
-            &TTL,
-            &FileAttr {
-                ino: file.file.inode,
-                size: match file.file.file_type {
-                    fuse::FileType::Directory => 0,
-                    fuse::FileType::File(_) => i32::MAX as u64,
-                },
-                blocks: match file.file.file_type {
-                    fuse::FileType::Directory => 0,
-                    fuse::FileType::File(_) => 1,
-                },
-                atime: UNIX_EPOCH, // 1970-01-01 00:00:00
-                mtime: UNIX_EPOCH,
-                ctime: UNIX_EPOCH,
-                crtime: UNIX_EPOCH,
-                kind: match file.file.file_type {
-                    fuse::FileType::Directory => FileType::Directory,
-                    fuse::FileType::File(_) => FileType::RegularFile,
-                },
-                perm: match file.file.file_type {
-                    fuse::FileType::Directory => 0o777,
-                    fuse::FileType::File(_) => 0o777,
-                },
-                nlink: match file.file.file_type {
-                    fuse::FileType::Directory => 2,
-                    fuse::FileType::File(_) => 1,
-                },
-                uid: req.uid(),
-                gid: req.gid(),
-                rdev: 0,
-                flags: 0,
-                blksize: 512,
-            },
-        )
-
-        // match ino {
-        //     1 => reply.attr(&TTL, &HELLO_DIR_ATTR),
-        //     2 => reply.attr(&TTL, &HELLO_TXT_ATTR),
-        //     _ => reply.error(ENOENT),
-        // }
+        reply.attr(&TTL, &file_attr(file.file, req.uid(), req.gid()))
     }
 
     fn read(
         &mut self,
         _req: &Request,
         ino: u64,
-        _fh: u64,
+        fh: u64,
         offset: i64,
         size: u32,
         _flags: i32,
@@ -221,6 +643,56 @@ impl Filesystem for HelloFS {
             fuse::FileType::Directory => {
                 reply.error(ENOENT);
                 return;
+            }
+            fuse::FileType::Tail => {
+                // Never block the single FUSE thread: reply from a task once data is available.
+                // Claim under the map lock, the same lock the reaper decides under: either this read claims
+                // first and the reaper skips the session, or the session is gone and the read gets EBADF.
+                let state = lock_sessions(&self.tail_sessions)
+                    .get_mut(&fh)
+                    .and_then(|s| s.claim.try_claim().then(|| Arc::clone(&s.state)));
+                let state = match state {
+                    Some(state) => state,
+                    None => {
+                        reply.error(libc::EBADF);
+                        return;
+                    }
+                };
+                let formatter = self.formatter.clone();
+                let tid = _req.pid();
+                self.handle.spawn(async move {
+                    // Run the read in its own task so a panic is reported instead of dropping the reply.
+                    let mut read = tokio::spawn(read_tail(Arc::clone(&state), formatter, size as usize));
+                    let mut ticker = tokio::time::interval(TAIL_KILL_CHECK_INTERVAL);
+                    let mut watch = KillWatch::default();
+                    let read = loop {
+                        tokio::select! {
+                            biased;
+                            r = &mut read => break r,
+                            _ = ticker.tick() => {
+                                if watch.observe(read_proc_status(tid).as_deref()) {
+                                    debug!("tail reader {} was killed; abandoning read", tid);
+                                    read.abort();
+                                    // The read may have completed just before the abort; put its lines back
+                                    // so they are not lost.
+                                    if let Ok(Ok(data)) = read.await {
+                                        state.lock().await.buffer.restore(data);
+                                    }
+                                    reply.error(libc::EINTR);
+                                    return;
+                                }
+                            }
+                        }
+                    };
+                    match read {
+                        Ok(Ok(data)) => reply.data(&data),
+                        Ok(Err(errno)) => reply.error(errno),
+                        Err(join_err) => {
+                            error!("tail read task failed: {}", join_err);
+                            reply.error(libc::EIO);
+                        }
+                    }
+                });
             }
             fuse::FileType::File(time_bounds) => {
                 let log_group_name = self.log_group_name.clone();
@@ -293,10 +765,40 @@ impl Filesystem for HelloFS {
                     reply.opened(fh, open_flags);
                     return;
                 }
+                fuse::FileType::Tail => {
+                    if _write {
+                        reply.error(libc::EACCES);
+                        return;
+                    }
+                    self.open_tail(reply);
+                    return;
+                }
             },
             None => {}
         }
         reply.error(libc::EACCES);
+    }
+
+    fn release(
+        &mut self,
+        _req: &Request,
+        _ino: u64,
+        fh: u64,
+        _flags: i32,
+        _lock_owner: Option<u64>,
+        _flush: bool,
+        reply: ReplyEmpty,
+    ) {
+        if let Some(session) = lock_sessions(&self.tail_sessions).remove(&fh) {
+            debug!("releasing tail session {}", fh);
+            drop(session); // aborts the tail task and the reaper timer
+        }
+        reply.ok();
+    }
+
+    fn destroy(&mut self) {
+        // Dropping each session aborts its tail task and reaper timer.
+        lock_sessions(&self.tail_sessions).clear();
     }
 
     fn readdir(&mut self, _req: &Request, ino: u64, _fh: u64, offset: i64, mut reply: ReplyDirectory) {
@@ -313,10 +815,7 @@ impl Filesystem for HelloFS {
             .map(|file| {
                 (
                     file.file.inode,
-                    match file.file.file_type {
-                        fuse::FileType::Directory => FileType::Directory,
-                        fuse::FileType::File(_) => FileType::RegularFile,
-                    },
+                    fuse_kind(&file.file.file_type),
                     file.file.name.clone(),
                 )
             })
@@ -360,6 +859,15 @@ pub fn is_valid_tps(v: String) -> Result<(), String> {
     }
 }
 
+/// Max tail sessions fits in usize and is at least 1.
+pub fn is_valid_max_tail_sessions(v: String) -> Result<(), String> {
+    match v.parse::<usize>() {
+        Ok(0) => Err("--max-tail-sessions must be at least 1".to_string()),
+        Ok(_) => Ok(()),
+        Err(_) => Err(format!("{} isn't a valid number of tail sessions", v)),
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let matches = App::new("cwl-mount")
@@ -389,6 +897,20 @@ async fn main() {
                         .takes_value(true)
                         .validator(regexes::validate_regex)
                         .help("CloudWatch Logs log group filter, a regular expression"),
+                )
+                .arg(
+                    Arg::with_name("tail-filter-pattern")
+                        .long("tail-filter-pattern")
+                        .takes_value(true)
+                        .help("CloudWatch Logs filter pattern applied to the live tail file `<mount>/tail`"),
+                )
+                .arg(
+                    Arg::with_name("max-tail-sessions")
+                        .long("max-tail-sessions")
+                        .takes_value(true)
+                        .validator(is_valid_max_tail_sessions)
+                        .default_value("8")
+                        .help("Maximum number of concurrently open `<mount>/tail` handles; each is one StartLiveTail session. Further opens fail with EBUSY."),
                 )
                 .arg(
                     Arg::with_name("allow-root")
@@ -463,6 +985,11 @@ async fn main() {
             let log_group_filter = matches.value_of("log-group-filter");
             let output_format = matches.value_of("output-format").unwrap();
             let formatter = format_cwl_log_event::LogFormatter::new(output_format).unwrap();
+            let tail_filter_pattern = matches.value_of("tail-filter-pattern");
+            let max_tail_sessions = matches
+                .value_of("max-tail-sessions")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(DEFAULT_MAX_TAIL_SESSIONS);
             let mountpoint = matches.value_of("mount-point").unwrap();
             let mut options = vec![MountOption::RO, MountOption::FSName("hello".to_string())];
             if matches.is_present("allow-root") {
@@ -477,13 +1004,15 @@ async fn main() {
                 log_group_filter,
                 file_tree,
                 formatter,
+                tail_filter_pattern,
+                max_tail_sessions,
             );
 
             // See: https://github.com/cberner/fuser/issues/179
             let (send, recv) = std::sync::mpsc::channel();
             ctrlc::set_handler(move || {
                 info!("CTRL-C pressed");
-                send.send(()).unwrap();
+                let _ = send.send(());
             })
             .unwrap();
             info!("starting...");
@@ -493,4 +1022,317 @@ async fn main() {
     }
 
     info!("finishing.");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PENDING: &str = "Name:\tcat\nTgid:\t42\nSigPnd:\t0000000000000100\nShdPnd:\t0000000000000000\n";
+    const SHARED_PENDING: &str =
+        "Name:\tcat\nTgid:\t42\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000100\n";
+    const NOT_PENDING: &str = "Name:\tcat\nTgid:\t42\nSigPnd:\t0000000000004000\nShdPnd:\t0000000000000000\n";
+
+    #[test]
+    fn sigkill_pending_parsing() {
+        assert!(status_has_sigkill_pending(PENDING));
+        assert!(status_has_sigkill_pending(SHARED_PENDING));
+        assert!(!status_has_sigkill_pending(NOT_PENDING));
+        // SIGTERM (bit 15) is not SIGKILL (bit 9).
+        assert!(!status_has_sigkill_pending("SigPnd:\t0000000000004000\n"));
+        assert!(!status_has_sigkill_pending(""));
+        assert!(!status_has_sigkill_pending("SigPnd:\tzzzz\n"));
+        assert!(!status_has_sigkill_pending("SigBlk:\t0000000000000100\n"));
+    }
+
+    #[test]
+    fn proc_status_is_not_killed_for_live_and_unknown_threads() {
+        let own = read_proc_status(std::process::id()).unwrap();
+        assert!(!status_has_sigkill_pending(&own));
+        assert!(read_proc_status(u32::MAX).is_none());
+    }
+
+    #[test]
+    fn kill_watch_needs_consecutive_confirmations() {
+        let mut w = KillWatch::default();
+        assert!(!w.observe(Some(PENDING)));
+        assert!(w.observe(Some(PENDING)));
+        // A clean or unreadable observation resets the streak.
+        let mut w = KillWatch::default();
+        assert!(!w.observe(Some(PENDING)));
+        assert!(!w.observe(Some(NOT_PENDING)));
+        assert!(!w.observe(Some(PENDING)));
+        assert!(!w.observe(None));
+        assert!(!w.observe(Some(PENDING)));
+        assert!(!w.observe(None));
+        assert!(!KillWatch::default().observe(None));
+    }
+
+    #[test]
+    fn kill_watch_rejects_changing_identity() {
+        let other = PENDING.replace("Tgid:\t42", "Tgid:\t77");
+        let mut w = KillWatch::default();
+        assert!(!w.observe(Some(PENDING)));
+        assert!(!w.observe(Some(&other)));
+        assert!(w.observe(Some(&other)));
+    }
+
+    #[test]
+    fn session_claim_read_first_then_reaper_skips() {
+        let t = TAIL_ORPHAN_TIMEOUT;
+        let m = std::sync::Mutex::new(SessionClaim::Unclaimed);
+        assert!(m.lock().unwrap().try_claim());
+        assert!(!m.lock().unwrap().try_reap(t * 2, t));
+        // Still claimed afterwards, and further reads keep working.
+        assert!(m.lock().unwrap().try_claim());
+        assert_eq!(*m.lock().unwrap(), SessionClaim::Claimed);
+    }
+
+    #[test]
+    fn session_claim_reaper_first_then_read_fails() {
+        let t = TAIL_ORPHAN_TIMEOUT;
+        let m = std::sync::Mutex::new(SessionClaim::Unclaimed);
+        assert!(m.lock().unwrap().try_reap(t, t));
+        assert!(!m.lock().unwrap().try_claim());
+        assert!(!m.lock().unwrap().try_claim());
+        // Reaping is decided once.
+        assert!(!m.lock().unwrap().try_reap(t * 2, t));
+    }
+
+    #[test]
+    fn session_claim_reaper_waits_for_timeout() {
+        let t = TAIL_ORPHAN_TIMEOUT;
+        let mut c = SessionClaim::Unclaimed;
+        assert!(!c.try_reap(t / 2, t));
+        assert!(c.try_claim());
+    }
+
+    #[test]
+    fn session_claim_concurrent_exactly_one_wins() {
+        let t = TAIL_ORPHAN_TIMEOUT;
+        for _ in 0..200 {
+            let m = Arc::new(std::sync::Mutex::new(SessionClaim::Unclaimed));
+            let (m1, m2) = (Arc::clone(&m), Arc::clone(&m));
+            let reader = std::thread::spawn(move || m1.lock().unwrap().try_claim());
+            let reaper = std::thread::spawn(move || m2.lock().unwrap().try_reap(t, t));
+            assert_ne!(reader.join().unwrap(), reaper.join().unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_session_cancels_reaper_timer() {
+        let slots = Arc::new(std::sync::Mutex::new(TailSlots::new(1)));
+        let tail = tokio::spawn(std::future::pending::<()>());
+        let reaper = tokio::spawn(tokio::time::sleep(TAIL_ORPHAN_TIMEOUT));
+        let (_tx, rx) = mpsc::channel(1);
+        let session = TailSession {
+            state: test_state(rx, Arc::new(std::sync::Mutex::new(None))),
+            abort: tail.abort_handle(),
+            reaper_abort: reaper.abort_handle(),
+            claim: SessionClaim::Unclaimed,
+            _permit: SlotPermit::acquire(&slots).unwrap(),
+        };
+        drop(session);
+        assert!(tail.await.unwrap_err().is_cancelled());
+        assert!(reaper.await.unwrap_err().is_cancelled());
+        assert!(SlotPermit::acquire(&slots).is_some());
+    }
+
+    #[test]
+    fn tail_open_is_refused_at_capacity() {
+        // `open_tail` replies EBUSY when `SlotPermit::acquire` returns None.
+        let slots = Arc::new(std::sync::Mutex::new(TailSlots::new(2)));
+        let a = SlotPermit::acquire(&slots).unwrap();
+        let _b = SlotPermit::acquire(&slots).unwrap();
+        assert!(SlotPermit::acquire(&slots).is_none());
+        assert!(!slots.lock().unwrap().try_acquire());
+        drop(a);
+        assert!(SlotPermit::acquire(&slots).is_some());
+    }
+
+    #[test]
+    fn tail_slot_accounting() {
+        let mut s = TailSlots::new(2);
+        assert!(s.try_acquire());
+        assert!(s.try_acquire());
+        assert!(!s.try_acquire());
+        s.release();
+        assert!(s.try_acquire());
+        s.release();
+        s.release();
+        s.release(); // extra release does not underflow
+        assert_eq!(s.used, 0);
+        assert!(s.try_acquire());
+    }
+
+    #[test]
+    fn slot_permit_frees_on_drop() {
+        let slots = Arc::new(std::sync::Mutex::new(TailSlots::new(1)));
+        let p = SlotPermit::acquire(&slots).unwrap();
+        assert!(SlotPermit::acquire(&slots).is_none());
+        drop(p);
+        assert!(SlotPermit::acquire(&slots).is_some());
+    }
+
+    #[test]
+    fn max_tail_sessions_validator() {
+        assert!(is_valid_max_tail_sessions("1".to_string()).is_ok());
+        assert!(is_valid_max_tail_sessions("8".to_string()).is_ok());
+        assert!(is_valid_max_tail_sessions("0".to_string()).is_err());
+        assert!(is_valid_max_tail_sessions("-1".to_string()).is_err());
+        assert!(is_valid_max_tail_sessions("x".to_string()).is_err());
+    }
+
+    #[test]
+    fn selection_errors_map_to_errno() {
+        assert_eq!(
+            errno_for_selection_error(&LogGroupSelectionError::NoneMatched),
+            libc::ENOENT
+        );
+        assert_eq!(
+            errno_for_selection_error(&LogGroupSelectionError::TooMany(11)),
+            libc::E2BIG
+        );
+    }
+
+    #[test]
+    fn tail_file_attr_is_read_only_empty_regular_file() {
+        let file = fuse::File::new(5, "tail", fuse::FileType::Tail, None);
+        let attr = file_attr(&file, 1, 2);
+        assert_eq!(
+            (attr.kind, attr.perm, attr.size),
+            (FileType::RegularFile, 0o444, 0)
+        );
+    }
+
+    fn test_state(
+        rx: mpsc::Receiver<FilteredLogEvent>,
+        end: SharedTailEnd,
+    ) -> Arc<tokio::sync::Mutex<TailSessionState>> {
+        Arc::new(tokio::sync::Mutex::new(TailSessionState {
+            rx,
+            buffer: LineBuffer::new(),
+            end,
+        }))
+    }
+
+    fn ev(m: &str) -> FilteredLogEvent {
+        FilteredLogEvent::new("g", "", Utc::now(), "s", m, Utc::now())
+    }
+
+    #[tokio::test]
+    async fn read_tail_returns_lines_then_persistent_error() {
+        let formatter = format_cwl_log_event::LogFormatter::new("${message}").unwrap();
+        let (tx, rx) = mpsc::channel(8);
+        let end: SharedTailEnd = Arc::new(std::sync::Mutex::new(None));
+        let txc = tx.clone();
+        tokio::spawn(run_tail_task(
+            async move {
+                txc.send(ev("hello")).await.unwrap();
+                txc.send(ev("world")).await.unwrap();
+                Err(CloudWatchLogsError::LiveTailStreamError("boom".to_string()))
+            },
+            Arc::clone(&end),
+            tx,
+        ));
+        let state = test_state(rx, end);
+        assert_eq!(
+            read_tail(Arc::clone(&state), formatter.clone(), 6).await.unwrap(),
+            b"hello\n"
+        );
+        assert_eq!(
+            read_tail(Arc::clone(&state), formatter.clone(), 100)
+                .await
+                .unwrap(),
+            b"world\n"
+        );
+        // The error is reported on every later read, not just the first.
+        for _ in 0..3 {
+            assert_eq!(
+                read_tail(Arc::clone(&state), formatter.clone(), 100).await,
+                Err(libc::EIO)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn read_tail_error_survives_an_aborted_read() {
+        let formatter = format_cwl_log_event::LogFormatter::new("${message}").unwrap();
+        let (tx, rx) = mpsc::channel(8);
+        let end: SharedTailEnd = Arc::new(std::sync::Mutex::new(None));
+        let (go, wait) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(run_tail_task(
+            async move {
+                let _ = wait.await;
+                Err(CloudWatchLogsError::LiveTailStreamError("boom".to_string()))
+            },
+            Arc::clone(&end),
+            tx,
+        ));
+        let state = test_state(rx, end);
+        // A read blocked while the task is still running is aborted.
+        let blocked = tokio::spawn(read_tail(Arc::clone(&state), formatter.clone(), 100));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        blocked.abort();
+        let _ = blocked.await;
+        go.send(()).unwrap();
+        assert_eq!(read_tail(state, formatter, 100).await, Err(libc::EIO));
+    }
+
+    #[tokio::test]
+    async fn read_tail_clean_end_is_eof_and_abort_is_eof_and_panic_is_error() {
+        let formatter = format_cwl_log_event::LogFormatter::new("${message}").unwrap();
+        for case in 0..3 {
+            let (tx, rx) = mpsc::channel(8);
+            let end: SharedTailEnd = Arc::new(std::sync::Mutex::new(None));
+            let task = tokio::spawn(run_tail_task(
+                async move {
+                    match case {
+                        0 => Ok(()),
+                        1 => std::future::pending().await,
+                        _ => panic!("test panic"),
+                    }
+                },
+                Arc::clone(&end),
+                tx,
+            ));
+            if case == 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                task.abort();
+            }
+            let _ = task.await;
+            let state = test_state(rx, end);
+            let want = if case == 2 { Err(libc::EIO) } else { Ok(vec![]) };
+            assert_eq!(
+                read_tail(state, formatter.clone(), 10).await,
+                want,
+                "case {}",
+                case
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn abandoned_read_chunk_can_be_restored() {
+        let formatter = format_cwl_log_event::LogFormatter::new("${message}").unwrap();
+        let (tx, rx) = mpsc::channel(8);
+        let end: SharedTailEnd = Arc::new(std::sync::Mutex::new(None));
+        tx.send(ev("one")).await.unwrap();
+        tx.send(ev("two")).await.unwrap();
+        drop(tx);
+        *end.lock().unwrap() = Some(TailEnd::Eof);
+        let state = test_state(rx, end);
+        let chunk = read_tail(Arc::clone(&state), formatter.clone(), 100)
+            .await
+            .unwrap();
+        assert_eq!(chunk, b"one\ntwo\n");
+        state.lock().await.buffer.restore(chunk);
+        assert_eq!(
+            read_tail(Arc::clone(&state), formatter.clone(), 100)
+                .await
+                .unwrap(),
+            b"one\ntwo\n"
+        );
+        assert_eq!(read_tail(state, formatter, 100).await, Ok(vec![]));
+    }
 }

@@ -93,6 +93,53 @@ drwxrwxrwx  2 asimi  staff  0 Dec 31  1969 2021
 [i-03e71e7954a899acb] Dec  4 00:00:07 ip-10-0-0-62 systemd[1]: Finished Daily man-db regeneration.[i-03e71e7954a899acb] Dec  4 00:03:01 ip-10-0-0-62 CRON[40987]: (root) CMD (/bin/sleep $[ ( $RANDOM % 3000 ) + 1 ]s; rm -f /var/log/awsagent-update.log; umask 037 && /opt/aws/awsagent/bin/update > /var/log/awsagent-update.log 2>&1)%
 ```
 
+### Live tail
+
+The mount root contains a special read-only file named `tail`. Reading it streams new log events as they
+arrive, formatted with `--output-format`, for the log groups selected by `--log-group-name` or
+`--log-group-filter`:
+
+```
+cat /tmp/foo/tail
+tail -n +1 -f /tmp/foo/tail
+grep --line-buffered ERROR /tmp/foo/tail
+```
+
+* The file reports a size of 0 and never reaches end of file. **GNU `tail -f <mount>/tail` is not
+  supported**: it waits for end of file before printing (the last 10 lines), so it prints nothing, and
+  `tail -n +1 -f` only prints promptly to a terminal (its output to a pipe is buffered). Prefer `cat`, e.g.
+  `cat /tmp/foo/tail | head -n 2`.
+
+* `tail` appears in the root listing, so recursive tools (`grep -r`, `find -exec cat`, `rsync`, indexers)
+  will open it and block forever. Exclude it (`grep -r --exclude=tail ...`) or point the tool at a specific
+  path instead of the mount root.
+
+* Each `open` of `<mount>/tail` starts its own CloudWatch Logs
+  [`StartLiveTail`](https://docs.aws.amazon.com/AmazonCloudWatchLogs/latest/APIReference/API_StartLiveTail.html)
+  session; closing the file ends it. You need `logs:StartLiveTail` in addition to the permissions above.
+* `--max-tail-sessions <N>` (default 8, minimum 1) caps the number of concurrently open `tail` handles per
+  mount; opening one more fails with `EBUSY` ("Device or resource busy"). A handle that is opened but never
+  read from for 60 seconds is closed by the mount (later reads on it fail with `EBADF`).
+* `--tail-filter-pattern <pattern>` applies a CloudWatch Logs
+  [filter pattern](https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/FilterAndPatternSyntax.html) to
+  the stream, e.g. `--tail-filter-pattern ERROR`.
+* Live tail supports at most **10 log groups** per session. If `--log-group-filter` matches more than 10,
+  opening `tail` fails with `E2BIG` ("Argument list too long"); if nothing matches it fails with `ENOENT`.
+  Details are logged at error level, so they show by default.
+* `--log-group-name` is matched exactly, using a server side name prefix lookup. `--log-group-filter` is an
+  **unanchored regular expression** matched against every log group name in the account (`prod` matches
+  `my-prod-app`; use `^prod-` to anchor).
+* Sessions longer than the service limit (3 hours) are reconnected automatically after a short backoff.
+  Events ingested while reconnecting are not replayed, so there can be a small gap. After 5 consecutive
+  failed or very short sessions reads fail with `EIO`; a session that delivers an event or lasts 30s+
+  resets the count, so quiet log groups are fine. Errors that cannot succeed on retry (access denied, log
+  group not found, invalid parameters) fail with `EIO` immediately, unless the tail already worked for this
+  mount (e.g. credential rotation), in which case the 5 failure budget applies. If the event rate exceeds
+  the service limit the stream is sampled and a warning is logged.
+* The AWS SDK sends live tail requests to the `stream-` prefixed CloudWatch Logs endpoint host (for example
+  `stream-logs.us-west-2.amazonaws.com`). Make sure that host is reachable from your network or VPC
+  endpoint configuration.
+
 ### Docker, for any OS
 
 Since `cwl-mount` requires FUSE it will not work out of the box on Windows. You can instead use a [Docker
@@ -118,6 +165,11 @@ AWS_ACCESS_KEY_ID=ABCDE
 AWS_SECRET_ACCESS_KEY=fghij
 AWS_REGION=us-west-2
 ```
+
+Live tail note: detecting a killed reader (so `Ctrl-C` on `cat <mount>/tail` returns promptly) reads
+`/proc/<tid>/status` of the reading thread. This only works when the daemon's `/proc` is in the same pid
+namespace as the readers. In a container with its own pid namespace, a killed reader may hang until the
+next event arrives.
 
 ### Usage help
 
@@ -173,9 +225,14 @@ FLAGS:
 OPTIONS:
         --log-group-filter <log-group-filter>    CloudWatch Logs log group filter, a regular expression
         --log-group-name <log-group-name>        CloudWatch Logs log group name
+        --max-tail-sessions <max-tail-sessions>
+            Maximum number of concurrently open `<mount>/tail` handles; each is one StartLiveTail session. Further
+            opens fail with EBUSY. [default: 8]
         --output-format <output-format>
             Output format string. Valid parameters to use are [log_group_name, event_id, ingestion_time,
             log_stream_name, message, timestamp]. [default: [${log_stream_name}] ${message}]
+        --tail-filter-pattern <tail-filter-pattern>
+            CloudWatch Logs filter pattern applied to the live tail file `<mount>/tail`
 
 ARGS:
     <mount-point>    Mount the AWS CloudWatch logs at the given directory

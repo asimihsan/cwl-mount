@@ -27,7 +27,12 @@ pub struct TimeBounds {
 pub enum FileType {
     Directory,
     File(TimeBounds),
+    /// The special live tail file at the root of the mount.
+    Tail,
 }
+
+/// Name of the live tail file at the root of the mount.
+pub const TAIL_FILE_NAME: &str = "tail";
 
 new_key_type! {
     pub struct FileKey;
@@ -112,6 +117,11 @@ impl FileTree {
         parent: Option<FileKey>,
     ) -> FileKey {
         self._create_file(name, FileType::File(time_bounds), parent)
+    }
+
+    /// Create the special live tail file, named `TAIL_FILE_NAME`, in `parent`.
+    pub fn create_tail_file(&mut self, parent: Option<FileKey>) -> FileKey {
+        self._create_file(TAIL_FILE_NAME, FileType::Tail, parent)
     }
 
     pub fn create_directory<T: Into<String>>(
@@ -213,6 +223,7 @@ pub fn create_file_tree_for_time_range(start_time: DateTime<Utc>, end_time: Date
     let just_under_one_minute = Duration::minutes(1) - Duration::nanoseconds(1);
     let expected_number_of_files = (end_time - start_time).num_minutes() as usize;
     let mut file_tree = FileTree::new(expected_number_of_files);
+    file_tree.create_tail_file(file_tree.get_root());
     let mut year = start_time.year();
     while year <= end_time.year() {
         let year_file = file_tree.create_directory(
@@ -253,12 +264,147 @@ pub fn create_file_tree_for_time_range(start_time: DateTime<Utc>, end_time: Date
     file_tree
 }
 
+/// Buffer of formatted, newline terminated lines waiting to be read from the live tail file.
+#[derive(Clone, Debug, Default)]
+pub struct LineBuffer {
+    lines: std::collections::VecDeque<Vec<u8>>,
+}
+
+impl LineBuffer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Append a formatted line. A trailing `\n` is added.
+    pub fn push_line(&mut self, line: &str) {
+        let mut bytes = Vec::with_capacity(line.len() + 1);
+        bytes.extend_from_slice(line.as_bytes());
+        bytes.push(b'\n');
+        self.lines.push_back(bytes);
+    }
+
+    /// Put bytes previously returned by `take_chunk` back at the front, e.g. when the read they were taken
+    /// for was abandoned before the reply was sent. Empty input is ignored.
+    pub fn restore(&mut self, chunk: Vec<u8>) {
+        if !chunk.is_empty() {
+            self.lines.push_front(chunk);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    /// Take as many whole lines as fit in `size` bytes. If the first line alone is larger than `size`,
+    /// take its first `size` bytes and keep the remainder buffered. Returns empty only if the buffer is
+    /// empty or `size` is zero.
+    pub fn take_chunk(&mut self, size: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        while let Some(front) = self.lines.front_mut() {
+            if out.is_empty() && front.len() > size {
+                out.extend(front.drain(..size));
+                break;
+            }
+            if out.len() + front.len() > size {
+                break;
+            }
+            if let Some(line) = self.lines.pop_front() {
+                out.extend(line);
+            }
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::TimeZone;
     use chrono::Utc;
 
     use crate::create_file_tree_for_time_range;
+    use crate::FileType;
+    use crate::LineBuffer;
+    use crate::TAIL_FILE_NAME;
+
+    #[test]
+    fn tail_file_is_at_root() {
+        let start_time = Utc.ymd(2020, 1, 1).and_hms(0, 0, 0);
+        let end_time = Utc.ymd(2020, 1, 2).and_hms(0, 0, 0);
+        let tree = create_file_tree_for_time_range(start_time, end_time);
+        // The root inode is always 1.
+        let tail = tree.get_child_for_inode(1, TAIL_FILE_NAME).unwrap();
+        assert_eq!(tail.file.file_type, FileType::Tail);
+        assert_eq!(tail.file.name, "tail");
+        assert!(tree.list_root().iter().any(|f| f.file.file_type == FileType::Tail));
+    }
+
+    #[test]
+    fn line_buffer_packs_whole_lines() {
+        let mut b = LineBuffer::new();
+        b.push_line("aaa");
+        b.push_line("bb");
+        b.push_line("c");
+        assert_eq!(b.take_chunk(7), b"aaa\nbb\n");
+        assert_eq!(b.take_chunk(100), b"c\n");
+        assert!(b.is_empty());
+        assert!(b.take_chunk(100).is_empty());
+    }
+
+    #[test]
+    fn line_buffer_splits_oversized_line() {
+        let mut b = LineBuffer::new();
+        b.push_line("abcdefgh");
+        b.push_line("z");
+        assert_eq!(b.take_chunk(4), b"abcd");
+        assert_eq!(b.take_chunk(4), b"efgh");
+        // The remainder ("\n") is packed together with following whole lines that fit.
+        assert_eq!(b.take_chunk(4), b"\nz\n");
+        assert!(b.is_empty());
+    }
+
+    #[test]
+    fn line_buffer_remainder_joins_following_lines() {
+        let mut b = LineBuffer::new();
+        b.push_line("abcdef");
+        b.push_line("g");
+        assert_eq!(b.take_chunk(5), b"abcde");
+        assert_eq!(b.take_chunk(10), b"f\ng\n");
+    }
+
+    #[test]
+    fn line_buffer_restore_puts_chunk_back_in_order() {
+        let mut b = LineBuffer::new();
+        b.push_line("aaa");
+        b.push_line("bb");
+        b.push_line("c");
+        let chunk = b.take_chunk(7);
+        assert_eq!(chunk, b"aaa\nbb\n");
+        b.restore(chunk);
+        b.restore(Vec::new());
+        assert_eq!(b.take_chunk(100), b"aaa\nbb\nc\n");
+        assert!(b.is_empty());
+    }
+
+    #[test]
+    fn line_buffer_restore_of_partial_line_keeps_remainder_after_it() {
+        let mut b = LineBuffer::new();
+        b.push_line("abcdef");
+        let chunk = b.take_chunk(4);
+        b.restore(chunk);
+        assert_eq!(b.take_chunk(100), b"abcdef\n");
+        // Restoring into an empty buffer makes it non-empty again.
+        let mut e = LineBuffer::new();
+        e.restore(b"x".to_vec());
+        assert!(!e.is_empty());
+    }
+
+    #[test]
+    fn line_buffer_never_empty_when_data_available() {
+        let mut b = LineBuffer::new();
+        b.push_line("abc");
+        assert_eq!(b.take_chunk(1), b"a");
+        assert!(!b.take_chunk(1).is_empty());
+    }
 
     #[test]
     fn test_create_files_for_time_range() {
