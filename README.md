@@ -49,7 +49,7 @@ https://docs.aws.amazon.com/AmazonCloudWatchLogs/latest/APIReference/API_StartQu
 * Access CloudWatch logs as if they are files. Use `cat` on certain time ranges, `grep --context`, etc.
 * Query latest logs instantaneouly; don't wait for S3 exports or transferring to a stream.
 * Cross platform
-  - Natively supports Linux and Mac OS X.
+  - Natively supports Linux (libfuse3) and Mac OS X (macFUSE).
   - Run on Windows via a Docker container.
 
 ## How To Use
@@ -240,75 +240,109 @@ Live tail note: detecting a killed reader (so `Ctrl-C` on `cat <mount>/tail` ret
 namespace as the readers. In a container with its own pid namespace, a killed reader may hang until the
 next event arrives.
 
+### Stopping and unmounting
+
+`Ctrl-C` (SIGINT), SIGTERM and SIGHUP all shut `cwl-mount` down the same way: open live tail sessions are closed
+(a reader blocked on `<mount>/tail` returns end of file at once), the mount is unmounted lazily, so it leaves
+`/proc/mounts` immediately even if a file is still open, and the process exits: within milliseconds when
+nothing is open, after about 0.25 s when files are still open. Requests that are in flight when the connection
+is aborted may fail with `ECONNABORTED` or `EIO`; later operations on a file that is still open get `ENOTCONN`
+("Transport endpoint is not connected") once `cwl-mount` has exited. A second signal during shutdown is
+ignored. The unmount itself runs an external helper (`fusermount3 -u -z`, for non-root users) without a timeout,
+so a hung helper could delay the exit. Whether the unmount worked is checked against `/proc/self/mountinfo`;
+macOS has no such file, so there the check falls back to classifying the unmount error, and a failed unmount may
+not be detected as precisely. SIGKILL cannot be handled and leaves a stale mount behind; clear it
+with `fusermount3 -u -z <mount>`.
+
+A reader loop such as `while true; do cat <mount>/tail; done` sees end of file at shutdown, and then stops being
+served because the mount has disappeared.
+
+If the mount is removed from outside (`fusermount3 -u <mount>` or `umount <mount>`), `cwl-mount` notices the end of
+the session, logs "unmounted externally" at warning level and exits with status 0. A plain `fusermount3 -u`
+fails with `EBUSY` while files are open on the mount. A lazy unmount from outside (`fusermount3 -uz <mount>`)
+only detaches the mount: `cwl-mount` keeps running until the last open file is closed and then exits with
+status 0. If the mount was already detached when a signal arrives, that is not a failure.
+
+After asking for the unmount, `cwl-mount` checks `/proc/self/mountinfo` to see whether the mount is really gone,
+instead of trusting the unmount call (which can report success without unmounting, for example when
+`fusermount3` is not available). If the mount is still listed, it logs `unmount of <mount> did not take effect` followed by `run:
+fusermount3 -uz '<mount>'` (on macOS the hint is `umount '<mount>'`, since `fusermount3` does not exist there) and exits with status 1. The same unmount and check run when the FUSE session ends with
+an error.
+
+Logs (and error messages) are written to stderr, so the stdout of `list-log-groups` contains only the group names.
+Log lines are coloured only when stderr is a terminal and `NO_COLOR` is unset or empty.
+
+Exit codes:
+
+| Code | Meaning |
+| ---- | ------- |
+| 0 | Success, clean shutdown after a signal, external unmount, or the mount was already unmounted |
+| 1 | Runtime failure: unmount failed (mount still attached), FUSE session error or panic, AWS error in `list-log-groups`, mount setup failure (e.g. missing or unusable mount point) |
+| 2 | Usage error (invalid command line) |
+
+A panic outside the FUSE session thread would exit with status 101; no such path is known, so it would indicate a bug.
+
 ### Usage help
 
 ```
-cwl-mount 0.1.2
+Usage: cwl-mount [OPTIONS] --region <region> <COMMAND>
 
-USAGE:
-    cwl-mount [FLAGS] [OPTIONS] --region <region> [SUBCOMMAND]
+Commands:
+  list-log-groups  List AWS CloudWatch Logs log groups then quit.
+  mount            Mount AWS CloudWatch Logs to a directory.
+  help             Print this message or the help of the given subcommand(s)
 
-FLAGS:
-    -h, --help       Prints help information
-    -V, --version    Prints version information
-    -v, --verbose    Verbose output. Set three times for maximum verbosity.
-
-OPTIONS:
-        --region <region>    AWS region, e.g. 'us-west-2'
-        --tps <tps>          Transactions per second (TPS) at which to call AWS CloudWatch Logs. [default: 5]
-
-SUBCOMMANDS:
-    help               Prints this message or the help of the given subcommand(s)
-    list-log-groups    List AWS CloudWatch Logs log groups then quit.
-    mount              Mount AWS CloudWatch Logs to a directory.
+Options:
+  -v, --verbose...       Verbose output. Set three times for maximum verbosity.
+      --region <region>  AWS region, e.g. 'us-west-2'
+      --tps <tps>        Transactions per second (TPS) at which to call AWS CloudWatch Logs. [default: 5]
+  -h, --help             Print help
+  -V, --version          Print version
 ```
 
 You can list log groups using `cwl-mount list-log-groups`:
 
 ```
-cwl-mount-list-log-groups
 List AWS CloudWatch Logs log groups then quit.
 
-USAGE:
-    cwl-mount --region <region> list-log-groups
+Usage: cwl-mount --region <region> list-log-groups
 
-FLAGS:
-    -h, --help       Prints help information
-    -V, --version    Prints version information
+Options:
+  -h, --help     Print help
+  -V, --version  Print version
 ```
 
 You can mount logs using `cwl-mount mount`:
 
 ```
-cwl-mount-mount
 Mount AWS CloudWatch Logs to a directory.
 
-USAGE:
-    cwl-mount --region <region> mount [FLAGS] [OPTIONS] <mount-point> <--log-group-name <log-group-name>|--log-group-filter <log-group-filter>>
+Usage: cwl-mount --region <region> mount [OPTIONS] <--log-group-name <log-group-name>|--log-group-filter <log-group-filter>> <mount-point>
 
-FLAGS:
-        --allow-root    Allow root user to access filesystem
-    -h, --help          Prints help information
-    -V, --version       Prints version information
+Arguments:
+  <mount-point>  Mount the AWS CloudWatch logs at the given directory
 
-OPTIONS:
-        --cache-ttl <cache-ttl>
-            How long a cached minute range is used before it is fetched again: seconds or a number with a suffix s, m,
-            h or d (e.g. 900, 30s, 15m, 2h, 1d). 0 disables the cache. Reading through `<mount>/nocache` always
-            bypasses the cache. [default: 15m]
-        --log-group-filter <log-group-filter>    CloudWatch Logs log group filter, a regular expression
-        --log-group-name <log-group-name>        CloudWatch Logs log group name
-        --max-tail-sessions <max-tail-sessions>
-            Maximum number of concurrently open `<mount>/tail` handles; each is one StartLiveTail session. Further
-            opens fail with EBUSY. [default: 8]
-        --output-format <output-format>
-            Output format string. Valid parameters to use are [log_group_name, event_id, ingestion_time,
-            log_stream_name, message, timestamp]. [default: [${log_stream_name}] ${message}]
-        --tail-filter-pattern <tail-filter-pattern>
-            CloudWatch Logs filter pattern applied to the live tail file `<mount>/tail`
-
-ARGS:
-    <mount-point>    Mount the AWS CloudWatch logs at the given directory
+Options:
+      --log-group-name <log-group-name>
+          CloudWatch Logs log group name
+      --log-group-filter <log-group-filter>
+          CloudWatch Logs log group filter, a regular expression
+      --tail-filter-pattern <tail-filter-pattern>
+          CloudWatch Logs filter pattern applied to the live tail file `<mount>/tail`
+      --max-tail-sessions <max-tail-sessions>
+          Maximum number of concurrently open `<mount>/tail` handles; each is one StartLiveTail session. Further opens
+          fail with EBUSY. [default: 8]
+      --cache-ttl <cache-ttl>
+          How long a cached minute range is used before it is fetched again: seconds or a number with a suffix s, m, h
+          or d (e.g. 900, 30s, 15m, 2h, 1d). 0 disables the cache. Reading through `<mount>/nocache` always bypasses the
+          cache. [default: 15m]
+      --output-format <output-format>
+          Output format string. Valid parameters to use are [log_group_name, event_id, ingestion_time, log_stream_name,
+          message, timestamp]. [default: "[${log_stream_name}] ${message}"]
+  -h, --help
+          Print help
+  -V, --version
+          Print version
 ```
 
 ### Troubleshooting
@@ -318,22 +352,45 @@ If you get an error about the directory already being mounted, try `umount /tmp/
 I recommend always passing in the AWS region in `--region`, even if you have the `AWS_REGION` environment
 variable set, otherwise STS temporary credentials may not work.
 
+## Changes in this release
+
+Upgrading from 0.1.2? These are the user-visible changes:
+
+* **libfuse3 is required on Linux** (and `fusermount3`, from the `fuse3` package). Earlier builds could link
+  libfuse2. The RPM and DEB packages now depend on `fuse3` / `fuse3-libs`.
+* **Amazon Linux 2023 packaging:** the RPM is built on Amazon Linux 2023 instead of the end-of-life Amazon
+  Linux 2 and is not intended for Amazon Linux 2 (its libfuse is 2.x).
+* **`--allow-root` was removed.** It never had any effect; a command line that still passes it now fails with
+  exit status 2 (unknown argument). Remove it from scripts.
+* **Logs and errors go to stderr**, so the stdout of `list-log-groups` is only the group names.
+* **Exit codes** are 0 (success, clean shutdown), 1 (runtime failure) and 2 (usage error); `list-log-groups`
+  now exits with 1 when the AWS call fails. See [Stopping and unmounting](#stopping-and-unmounting).
+* **`--cache-ttl` defaults to 15 minutes:** cache entries now expire, so late-arriving log events appear
+  without remounting.
+* **New `nocache/` directory and `tail` file** at the mount root: `nocache/` always reads fresh data and `tail`
+  streams live events. Tools that walk the whole mount (`grep -r`, `find`, `rsync`) will see and open `tail`,
+  which blocks; exclude it.
+
 ## Installation
 
-Linux with RPM:
+On Linux, `cwl-mount` needs libfuse3 and `fusermount3` (the `fuse3` package, which lets non-root users mount and
+unmount). libfuse2 (the `fuse` / `libfuse2` packages) is not supported. The RPM and DEB packages depend on these
+and pull them in.
+
+Linux with RPM (built on and tested with Amazon Linux 2023):
 
 ```
 wget https://github.com/asimihsan/cwl-mount/releases/download/v0.1.2/cwl-mount-0.1.2-1-x86_64.rpm
-yum localinstall cwl-mount-0.1.2-1-x86_64.rpm
+dnf install ./cwl-mount-0.1.2-1-x86_64.rpm
 cwl-mount --help
 ```
 
-Linux with DEB:
+Linux with DEB (built on Debian 12; tested on Debian 12 and Ubuntu 22.04 and 24.04; Debian 13 ships libfuse3.so.4,
+so it needs a package built there):
 
 ```
 wget https://github.com/asimihsan/cwl-mount/releases/download/v0.1.2/cwl-mount-0.1.2-1-x86_64.deb
-apt -y install gdebi
-gdebi cwl-mount-0.1.2-1-x86_64.deb
+apt -y install ./cwl-mount-0.1.2-1-x86_64.deb
 cwl-mount --help
 ```
 
@@ -388,10 +445,30 @@ AWS_SECRET_ACCESS_KEY=fghij
 AWS_REGION=us-west-2
 ```
 
-### Building RPM
+### Building from source
+
+Install a Rust toolchain (the version in `src/rust-toolchain.toml` is selected automatically by `rustup`), a C
+compiler, `pkg-config` and the libfuse3 development files, and no libfuse2 development files:
 
 ```
-docker build . --file Dockerfile.amazonlinux2 --tag cwl-mount-al2:latest
+# Debian / Ubuntu
+apt install build-essential pkg-config libfuse3-dev fuse3
+# Amazon Linux 2023
+dnf install gcc make pkgconf-pkg-config fuse3-devel fuse3
+
+cd src && cargo build --profile production
+```
+
+The `fuser` dependency is built with its `libfuse3` feature, so the build fails if `fuse3.pc` is not found, rather
+than falling back to libfuse2. `build_deb.sh` and `build_rpm.sh` also fail if the resulting binary does not link
+libfuse3 (or links libfuse2).
+
+### Building RPM
+
+The RPM is built on Amazon Linux 2023.
+
+```
+docker build . --file Dockerfile.amazonlinux2023 --tag cwl-mount-al2023:latest
 
 docker run \
     --privileged \
@@ -400,7 +477,7 @@ docker run \
     --volume "$(pwd):/workspace" \
     --workdir /workspace \
     --env-file $HOME/.aws_kitten_cat_credentials_docker \
-    cwl-mount-al2:latest ./build_rpm.sh
+    cwl-mount-al2023:latest ./build_rpm.sh
 
 rmdir /tmp/foo ; mkdir /tmp/foo
 docker run \
@@ -413,7 +490,7 @@ docker run \
     --volume "/tmp/foo:/tmp/foo" \
     --workdir /workspace \
     --env-file $HOME/.aws_kitten_cat_credentials_docker \
-    public.ecr.aws/amazonlinux/amazonlinux:2 ./test_rpm.sh
+    public.ecr.aws/amazonlinux/amazonlinux:2023 ./test_rpm.sh
 ```
 
 ### Building DEB
