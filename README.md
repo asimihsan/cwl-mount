@@ -151,28 +151,63 @@ cat /tmp/foo/2023/12/04/00-07          # may be served from the cache
 cat /tmp/foo/nocache/2023/12/04/00-07  # always asks CloudWatch Logs
 ```
 
-* **The cache** is an in-process LRU (about one hour's worth of minute files) of the formatted output for a
-  minute range. A range is only cached if it ended more than 5 minutes ago, so recent minutes are always
-  fetched fresh. The cache is not shared between mounts and is lost when `cwl-mount` exits.
+* **The cache** is an in-process LRU of the formatted output for a minute range, holding up to 60 minute
+  ranges, each for at most the cache TTL (15 minutes by default, see `--cache-ttl` below). A range is only
+  cached if it ended more than 5 minutes ago, so recent minutes are always fetched fresh. The cache is not
+  shared between mounts and is lost when `cwl-mount` exits.
+* **`--cache-ttl <DURATION>` (default `15m`):** an entry is used for `DURATION` after it was stored (a flat
+  time to live from insertion; reading it does not extend it). Once it is `DURATION` old, the next read
+  treats it as missing, fetches fresh data from CloudWatch Logs and stores that with a new age. Expiry is
+  checked on read; there is no background sweep, so an expired entry that is not read again just stays in the
+  LRU until it is evicted or replaced. `DURATION` is a whole number of seconds (`900`) or a whole number
+  followed by one lowercase suffix: `s`, `m`, `h` or `d` (`30s`, `15m`, `2h`, `1d`). `0` disables the cache
+  entirely: nothing is read from or written to it. Whitespace, signs, decimals, uppercase suffixes and other
+  suffixes are rejected, as is anything above 3650 days. There is no "never expire" keyword; pass a large
+  value such as `365d` for effectively unlimited. Reads through `nocache` ignore the TTL (they never use the
+  cache).
+* **Behaviour change from earlier versions:** the default 15 minute TTL is new. Before `--cache-ttl`, entries
+  lived until LRU eviction. If you relied on old ranges staying cached indefinitely, pass a large value such as
+  `--cache-ttl 365d` (the maximum is `3650d`). Late-arriving events show up once the entry has expired, or
+  immediately through `nocache`.
 * **When to use `nocache`:** CloudWatch Logs can ingest events late. If a minute older than 5 minutes was read
-  before those events arrived, the normal path keeps returning the first result while it stays in the cache.
-  Read the same file under `nocache` to see the current data. `nocache` reads neither read from nor write to
-  the cache.
+  before those events arrived, the normal path keeps returning the first result until its cache entry
+  expires (at most `--cache-ttl` after it was stored) or is evicted. Read the same file under `nocache` to
+  see the current data right away, or lower `--cache-ttl` / use `--cache-ttl 0`. `nocache` reads neither
+  read from nor write to the cache.
+* **Errors:** a minute file is built from every matching log group. If fetching any one log group fails
+  (or its fetch task panics), the whole read fails with `EIO`: there is no partial output (fail-closed). The
+  other groups' in-flight fetches are cancelled, and nothing is cached for the failed read, so a retry
+  fetches every group again. The log group named in the error log is the first one to fail (arbitrary
+  among failures that happen at the same time).
 * **Cost and snapshots:** every **open** of a file under `nocache` is one CloudWatch Logs API call (subject
   to the API TPS limit and pricing), no matter how many `read` calls it takes to deliver the output. The
   fetch happens at the first read of the handle. Each open handle shows a consistent snapshot taken at that
   first read; holding a handle open does not refresh it, so close and re-open the file (or run `cat` again)
   to see newer data. Different opens never share data. The same per-open snapshot applies to the normal
-  tree, where the fetch can be served from the cache. Every open handle keeps its fetched snapshot (the
+  tree, where the fetch can be served from the cache, so a snapshot taken from the cache can be as old as
+  the TTL (plus the time it stays open). Every open handle keeps its fetched snapshot (the
   full formatted output of that minute range) in memory until it is closed; there is no cap on the number
   of handles or on total bytes. On the cached path the snapshot may share a buffer with an LRU cache entry,
   so it can keep an evicted entry alive until the handle is closed. Avoid holding many handles to large
   minutes open. Don't point recursive tools (`grep -r`, `find`) at
   `nocache` unless you want that many API calls.
-* **Memory/startup:** `nocache` shares its nodes with the normal tree, so it adds no startup time or memory.
-  Inodes under `nocache` are the normal inode with bit 62 set. That is fine on 64-bit systems; 32-bit
-  userland built without large file support (`_FILE_OFFSET_BITS=64`) may get `EOVERFLOW` from `stat` (and
-  `ls -i`) on these entries.
+* **Memory/startup:** the directory tree (years, months, days and minute files, including `nocache`) is
+  virtual: no node is stored per file or directory, they are derived from the path or inode when looked up or
+  listed. Building it is constant time, and its memory use does not depend on the time range. The tree covers
+  whole calendar years of the mount-start window `[now - 365 days, now]`: every year that window touches,
+  January 1 to December 31, so usually two calendar years (about 730 days, including future days up to
+  December 31 of the current year; `now` is read once, at mount start). The previous eager tree held
+  about 1.05 million nodes for that. Measured on one machine (so treat as indicative): idle resident memory
+  was 13.3 MB for a release build (23.8 MB debug) versus roughly 299-319 MB (debug) with the old eager tree,
+  about 278 MB of which was the tree alone; the time from process start to the first `ls` was about 0.03 s
+  (release); and resident memory stayed flat (13.6 MB) after traversing all 1,052,715 entries. What uses
+  memory now is the runtime and AWS SDK, the logs cache, and open handles (see above).
+  The year window is fixed at mount start: a mount that keeps running across New Year has no directory for
+  the new year until it is unmounted and mounted again (this is how it has always behaved).
+  Inodes encode the date: they are 64-bit values that do not follow the numbering of earlier versions, and
+  under `nocache` bit 62 is also set. That is fine on 64-bit systems; 32-bit userland built without large
+  file support (`_FILE_OFFSET_BITS=64`) may get `EOVERFLOW` from `stat` (and `ls -i`) on the year, month,
+  day and minute entries.
 
 ### Docker, for any OS
 
@@ -257,6 +292,10 @@ FLAGS:
     -V, --version       Prints version information
 
 OPTIONS:
+        --cache-ttl <cache-ttl>
+            How long a cached minute range is used before it is fetched again: seconds or a number with a suffix s, m,
+            h or d (e.g. 900, 30s, 15m, 2h, 1d). 0 disables the cache. Reading through `<mount>/nocache` always
+            bypasses the cache. [default: 15m]
         --log-group-filter <log-group-filter>    CloudWatch Logs log group filter, a regular expression
         --log-group-name <log-group-name>        CloudWatch Logs log group name
         --max-tail-sessions <max-tail-sessions>

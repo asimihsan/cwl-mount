@@ -266,8 +266,8 @@ fn readdir_entries(
     entries.extend(file_tree.list_children(directory).into_iter().map(|file| {
         (
             file.inode(),
-            fuse_kind(&file.file.file_type),
-            file.file.name.clone(),
+            fuse_kind(&file.file().file_type),
+            file.file().name.clone(),
         )
     }));
     entries
@@ -563,9 +563,10 @@ impl HelloFS {
         formatter: format_cwl_log_event::LogFormatter,
         tail_filter_pattern: Option<&str>,
         max_tail_sessions: usize,
+        cache_ttl: std::time::Duration,
     ) -> Self {
         let direct_io = true;
-        let cwl_actor_handle = Arc::new(CloudWatchLogsActorHandle::new(cwl.clone()));
+        let cwl_actor_handle = Arc::new(CloudWatchLogsActorHandle::new(cwl.clone(), cache_ttl));
 
         Self {
             handle: Arc::new(handle),
@@ -696,7 +697,7 @@ impl Filesystem for HelloFS {
         let child = child.unwrap();
         reply.entry(
             &TTL,
-            &file_attr(child.file, child.inode(), req.uid(), req.gid()),
+            &file_attr(child.file(), child.inode(), req.uid(), req.gid()),
             0,
         );
     }
@@ -709,13 +710,13 @@ impl Filesystem for HelloFS {
             return;
         }
         let file = file.unwrap();
-        match &file.file.file_type {
+        match &file.file().file_type {
             fuse::FileType::Directory | fuse::FileType::Tail => {}
             fuse::FileType::File(_info) => {
-                debug!("file: {:?}", file.file);
+                debug!("file: {:?}", file.file());
             }
         }
-        reply.attr(&TTL, &file_attr(file.file, file.inode(), req.uid(), req.gid()))
+        reply.attr(&TTL, &file_attr(file.file(), file.inode(), req.uid(), req.gid()))
     }
 
     fn read(
@@ -737,7 +738,7 @@ impl Filesystem for HelloFS {
             return;
         }
         let file = file.unwrap().clone();
-        match file.file.file_type {
+        match file.file().file_type {
             fuse::FileType::Directory => {
                 reply.error(ENOENT);
                 return;
@@ -797,7 +798,7 @@ impl Filesystem for HelloFS {
                 let log_group_filter = self.log_group_filter.clone();
                 let cwl_actor_handle = Arc::clone(&self.cwl_actor_handle);
                 let formatter = self.formatter.clone();
-                let cache_policy = cache_policy_for(file.nocache);
+                let cache_policy = cache_policy_for(file.nocache());
                 let results = Arc::clone(&self.file_results);
                 // Never block the single FUSE thread on a network call: reply from a task.
                 self.handle.spawn(async move {
@@ -879,7 +880,7 @@ impl Filesystem for HelloFS {
 
         let file_tree = Arc::clone(&self.file_tree);
         match file_tree.get_file_by_inode(inode) {
-            Some(file) => match file.file.file_type {
+            Some(file) => match file.file().file_type {
                 fuse::FileType::Directory => {}
                 fuse::FileType::File(_) => {
                     let open_flags = if self.direct_io { FOPEN_DIRECT_IO } else { 0 };
@@ -945,6 +946,11 @@ impl Filesystem for HelloFS {
         }
         reply.ok();
     }
+}
+
+/// Valid cache time to live, see `cwl_lib::parse_cache_ttl`.
+pub fn is_valid_cache_ttl(v: String) -> Result<(), String> {
+    cwl_lib::parse_cache_ttl(&v).map(|_| ())
 }
 
 /// Valid transactions per second (TPS) value fits in usize and is not zero.
@@ -1013,6 +1019,14 @@ async fn main() {
                         .validator(is_valid_max_tail_sessions)
                         .default_value("8")
                         .help("Maximum number of concurrently open `<mount>/tail` handles; each is one StartLiveTail session. Further opens fail with EBUSY."),
+                )
+                .arg(
+                    Arg::with_name("cache-ttl")
+                        .long("cache-ttl")
+                        .takes_value(true)
+                        .validator(is_valid_cache_ttl)
+                        .default_value("15m")
+                        .help("How long a cached minute range is used before it is fetched again: seconds or a number with a suffix s, m, h or d (e.g. 900, 30s, 15m, 2h, 1d). 0 disables the cache. Reading through `<mount>/nocache` always bypasses the cache."),
                 )
                 .arg(
                     Arg::with_name("allow-root")
@@ -1092,6 +1106,18 @@ async fn main() {
                 .value_of("max-tail-sessions")
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(DEFAULT_MAX_TAIL_SESSIONS);
+            // The clap validator already rejects bad values, so this only fails if it and the parser drift
+            // apart. Never fall back to a default silently.
+            let cache_ttl = match matches.value_of("cache-ttl") {
+                None => cwl_lib::DEFAULT_CACHE_TTL,
+                Some(v) => match cwl_lib::parse_cache_ttl(v) {
+                    Ok(ttl) => ttl,
+                    Err(err) => {
+                        eprintln!("error: invalid value for --cache-ttl: {}", err);
+                        std::process::exit(2);
+                    }
+                },
+            };
             let mountpoint = matches.value_of("mount-point").unwrap();
             let mut options = vec![MountOption::RO, MountOption::FSName("hello".to_string())];
             if matches.is_present("allow-root") {
@@ -1108,6 +1134,7 @@ async fn main() {
                 formatter,
                 tail_filter_pattern,
                 max_tail_sessions,
+                cache_ttl,
             );
 
             // See: https://github.com/cberner/fuser/issues/179
@@ -1286,6 +1313,31 @@ mod tests {
     }
 
     #[test]
+    fn cache_ttl_validator() {
+        for ok in [
+            "0", "00", "0s", "0d", "900", "30s", "15m", "2h", "1d", "365d", "3650d",
+        ] {
+            assert!(is_valid_cache_ttl(ok.to_string()).is_ok(), "{}", ok);
+        }
+        for bad in [
+            "",
+            "-1",
+            "-5",
+            "15M",
+            "10M",
+            "1w",
+            "1.5h",
+            "never",
+            "3651d",
+            "99999999999d",
+            " 15m",
+            " 5",
+        ] {
+            assert!(is_valid_cache_ttl(bad.to_string()).is_err(), "{:?}", bad);
+        }
+    }
+
+    #[test]
     fn selection_errors_map_to_errno() {
         assert_eq!(
             errno_for_selection_error(&LogGroupSelectionError::NoneMatched),
@@ -1299,7 +1351,7 @@ mod tests {
 
     #[test]
     fn tail_file_attr_is_read_only_empty_regular_file() {
-        let file = fuse::File::new(5, "tail", fuse::FileType::Tail, None);
+        let file = fuse::File::new(5, "tail", fuse::FileType::Tail);
         let attr = file_attr(&file, 5, 1, 2);
         assert_eq!(
             (attr.kind, attr.perm, attr.size),
@@ -1312,7 +1364,7 @@ mod tests {
         for name in path {
             current = tree.get_child_for_inode(current.inode(), *name).unwrap();
         }
-        (current.inode(), current.nocache, current.file.clone())
+        (current.inode(), current.nocache(), current.file().clone())
     }
 
     #[test]
@@ -1326,11 +1378,11 @@ mod tests {
         assert_eq!(cache_policy_for(c_flag), CachePolicy::Bypass);
         // getattr by inode resolves to the same policy as lookup did.
         assert_eq!(
-            cache_policy_for(tree.get_file_by_inode(c_ino).unwrap().nocache),
+            cache_policy_for(tree.get_file_by_inode(c_ino).unwrap().nocache()),
             CachePolicy::Bypass
         );
         assert_eq!(
-            cache_policy_for(tree.get_file_by_inode(n_ino).unwrap().nocache),
+            cache_policy_for(tree.get_file_by_inode(n_ino).unwrap().nocache()),
             CachePolicy::UseCache
         );
         let (a, b) = (file_attr(&n_file, n_ino, 1, 2), file_attr(&c_file, c_ino, 1, 2));

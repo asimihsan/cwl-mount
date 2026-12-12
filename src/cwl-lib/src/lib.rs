@@ -6,6 +6,7 @@
 #[macro_use]
 extern crate derivative;
 
+use std::future::Future;
 use std::sync::Arc;
 
 use aws_config::{BehaviorVersion, Region};
@@ -66,6 +67,16 @@ pub enum CloudWatchLogsError {
 
     #[error("the CloudWatch Logs actor is not available (its task ended or dropped the request)")]
     ActorUnavailable,
+
+    #[error("failed to get log events for log group {log_group_name}")]
+    LogGroupFetchFailed {
+        log_group_name: String,
+        #[source]
+        source: Box<CloudWatchLogsError>,
+    },
+
+    #[error("the task fetching log events for log group {log_group_name} did not complete: {reason}")]
+    FetchTaskFailed { log_group_name: String, reason: String },
 
     #[error("unknown cloudwatch logs error")]
     Unknown,
@@ -307,6 +318,8 @@ struct CacheKey {
 #[derive(Clone, Debug)]
 struct CacheValue {
     pub data_to_display: Bytes,
+    /// When the value was stored. The entry expires `ttl` after this, see `is_expired`.
+    pub inserted_at: std::time::Instant,
 }
 
 #[derive(Derivative)]
@@ -714,12 +727,175 @@ fn is_cacheable(cache_key: &CacheKey, now: DateTime<Utc>) -> bool {
     now - cache_key.time_bounds.last_event_time > Duration::minutes(CACHEABLE_AFTER_MINUTES)
 }
 
-fn should_read_cache(policy: CachePolicy) -> bool {
-    policy == CachePolicy::UseCache
+/// The default time to live of an entry of the logs display cache.
+pub const DEFAULT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// The longest accepted time to live, 10 years. Larger values are rejected so a typo cannot overflow.
+pub const MAX_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(3650 * 24 * 60 * 60);
+
+/// Parse a cache time to live: a non negative integer number of seconds (`900`) or an integer followed by
+/// one lowercase suffix: `s` seconds, `m` minutes, `h` hours, `d` days (`30s`, `15m`, `2h`, `1d`).
+/// `0` (with or without a suffix) is valid and means the cache is disabled. Whitespace, signs, decimals,
+/// uppercase suffixes, other suffixes and an empty string are errors, as is anything above `MAX_CACHE_TTL`.
+pub fn parse_cache_ttl(value: &str) -> Result<std::time::Duration, String> {
+    let invalid = || {
+        format!(
+            "'{}' isn't a valid cache time to live; use seconds or a number with a suffix s, m, h or d, e.g. 900, 30s, 15m, 2h, 1d",
+            value
+        )
+    };
+    let (digits, seconds_per_unit) = match value.as_bytes().last() {
+        None => return Err(invalid()),
+        Some(b's') => (&value[..value.len() - 1], 1u64),
+        Some(b'm') => (&value[..value.len() - 1], 60),
+        Some(b'h') => (&value[..value.len() - 1], 60 * 60),
+        Some(b'd') => (&value[..value.len() - 1], 24 * 60 * 60),
+        Some(_) => (value, 1),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    let seconds = digits
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(seconds_per_unit))
+        .ok_or_else(|| format!("'{}' is too large for a cache time to live", value))?;
+    let ttl = std::time::Duration::from_secs(seconds);
+    if ttl > MAX_CACHE_TTL {
+        return Err(format!(
+            "'{}' is too large for a cache time to live; the maximum is 3650d",
+            value
+        ));
+    }
+    Ok(ttl)
 }
 
-fn should_write_cache(policy: CachePolicy, cache_key: &CacheKey, now: DateTime<Utc>) -> bool {
-    policy == CachePolicy::UseCache && is_cacheable(cache_key, now)
+/// Whether a cache entry stored at `inserted_at` is expired at `now`: a flat time to live from insertion.
+/// Exactly `ttl` old is expired.
+fn is_expired(inserted_at: std::time::Instant, now: std::time::Instant, ttl: std::time::Duration) -> bool {
+    now.saturating_duration_since(inserted_at) >= ttl
+}
+
+/// A zero time to live disables the cache, like `CachePolicy::Bypass`.
+fn should_read_cache(policy: CachePolicy, ttl: std::time::Duration) -> bool {
+    policy == CachePolicy::UseCache && !ttl.is_zero()
+}
+
+fn should_write_cache(
+    policy: CachePolicy,
+    ttl: std::time::Duration,
+    cache_key: &CacheKey,
+    now: DateTime<Utc>,
+) -> bool {
+    policy == CachePolicy::UseCache && !ttl.is_zero() && is_cacheable(cache_key, now)
+}
+
+/// The result of looking a key up in the logs display cache.
+#[derive(Debug, Eq, PartialEq)]
+enum CacheLookup {
+    /// A fresh entry.
+    Hit(Bytes),
+    /// An entry existed but was `ttl` old or older; it has been removed from the cache.
+    Expired,
+    /// No entry, or the policy or ttl say the cache is not read.
+    Miss,
+}
+
+/// Look `key` up at time `now`. Nothing is read when `should_read_cache` is false. An expired entry is
+/// removed (lazily, there is no background sweep) so the caller's fresh result is stored with a new
+/// `inserted_at`.
+fn cache_lookup(
+    cache: &mut LruCache<CacheKey, CacheValue>,
+    policy: CachePolicy,
+    key: &CacheKey,
+    now: std::time::Instant,
+    ttl: std::time::Duration,
+) -> CacheLookup {
+    if !should_read_cache(policy, ttl) {
+        return CacheLookup::Miss;
+    }
+    match cache.get(key) {
+        Some(value) if !is_expired(value.inserted_at, now, ttl) => {
+            CacheLookup::Hit(value.data_to_display.clone())
+        }
+        Some(value) => {
+            debug!(
+                "cache entry expired after {:?} (ttl {:?}), fetching fresh data. cache_key: {:?}",
+                now.saturating_duration_since(value.inserted_at),
+                ttl,
+                key
+            );
+            cache.pop(key);
+            CacheLookup::Expired
+        }
+        None => CacheLookup::Miss,
+    }
+}
+
+/// Store `data` for `key` stamped `now` if `should_write_cache` allows it. Returns whether it was stored.
+fn cache_store(
+    cache: &mut LruCache<CacheKey, CacheValue>,
+    policy: CachePolicy,
+    key: CacheKey,
+    data: Bytes,
+    now: std::time::Instant,
+    ttl: std::time::Duration,
+    utc_now: DateTime<Utc>,
+) -> bool {
+    if !should_write_cache(policy, ttl, &key, utc_now) {
+        return false;
+    }
+    cache.put(
+        key,
+        CacheValue {
+            data_to_display: data,
+            inserted_at: now,
+        },
+    );
+    true
+}
+
+/// Turn the outcome of one spawned per-log-group fetch task into a result, naming the log group in the
+/// error: a failed fetch becomes `LogGroupFetchFailed` and a panicked or cancelled task `FetchTaskFailed`.
+fn fetch_task_result<T>(
+    log_group_name: &str,
+    joined: Result<Result<T, CloudWatchLogsError>, tokio::task::JoinError>,
+) -> Result<T, CloudWatchLogsError> {
+    match joined {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(source)) => Err(CloudWatchLogsError::LogGroupFetchFailed {
+            log_group_name: log_group_name.to_string(),
+            source: Box::new(source),
+        }),
+        Err(join_error) => Err(CloudWatchLogsError::FetchTaskFailed {
+            log_group_name: log_group_name.to_string(),
+            reason: join_error_reason(&join_error),
+        }),
+    }
+}
+
+/// Reason text for a task that did not complete. Starts with a stable prefix: `task panicked` or
+/// `task was cancelled` (anything else is `task failed`), followed by tokio's description for panics.
+fn join_error_reason(join_error: &tokio::task::JoinError) -> String {
+    if join_error.is_panic() {
+        format!("task panicked: {}", join_error)
+    } else if join_error.is_cancelled() {
+        "task was cancelled".to_string()
+    } else {
+        format!("task failed: {}", join_error)
+    }
+}
+
+/// Aborts the spawned fetch tasks when dropped, so a failure of one (or cancellation of the caller)
+/// does not leave the others running. Aborting a finished task does nothing.
+struct AbortOnDrop<T>(Vec<JoinHandle<T>>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        for handle in &self.0 {
+            handle.abort();
+        }
+    }
 }
 
 #[instrument(level = "debug", skip(cwl, cache))]
@@ -731,7 +907,49 @@ async fn get_logs_to_display(
     cwl: Arc<CloudWatchLogsImpl>,
     cache: Arc<tokio::sync::Mutex<LruCache<CacheKey, CacheValue>>>,
     cache_policy: CachePolicy,
+    cache_ttl: std::time::Duration,
 ) -> Result<Bytes, CloudWatchLogsError> {
+    let list_cwl = Arc::clone(&cwl);
+    get_logs_to_display_with(
+        log_group_name_matcher,
+        start_time,
+        end_time,
+        formatter,
+        cache,
+        cache_policy,
+        cache_ttl,
+        move || async move { list_cwl.get_log_group_names().await },
+        move |log_group_name| {
+            let cwl = Arc::clone(&cwl);
+            async move {
+                cwl.get_log_events(log_group_name, Some(start_time), Some(end_time), None)
+                    .await
+            }
+        },
+    )
+    .await
+}
+
+/// The body of `get_logs_to_display` with the CloudWatch Logs calls injected: `list_log_groups` returns
+/// all log group names (called only on a cache miss, after the lookup) and `fetch` returns the events of
+/// one log group (run in its own spawned task).
+async fn get_logs_to_display_with<L, LFut, F, Fut>(
+    log_group_name_matcher: LogGroupNameMatcher,
+    start_time: DateTime<Utc>,
+    end_time: DateTime<Utc>,
+    formatter: format_cwl_log_event::LogFormatter,
+    cache: Arc<tokio::sync::Mutex<LruCache<CacheKey, CacheValue>>>,
+    cache_policy: CachePolicy,
+    cache_ttl: std::time::Duration,
+    list_log_groups: L,
+    fetch: F,
+) -> Result<Bytes, CloudWatchLogsError>
+where
+    L: FnOnce() -> LFut,
+    LFut: Future<Output = Result<Vec<String>, CloudWatchLogsError>>,
+    F: Fn(String) -> Fut + Clone + Send + 'static,
+    Fut: Future<Output = Result<Vec<FilteredLogEvent>, CloudWatchLogsError>> + Send + 'static,
+{
     let cache_key = CacheKey {
         log_group_name_matcher: log_group_name_matcher.clone(),
         time_bounds: TimeBounds {
@@ -742,40 +960,45 @@ async fn get_logs_to_display(
     };
     debug!("get_logs_to_display. cache_key: {:?}", cache_key);
     let cache = Arc::clone(&cache);
-    if should_read_cache(cache_policy) {
+    // The lock is only held for the lookup here and for the store below, never across the fetch. With a
+    // zero ttl or `Bypass` the cache is not touched and the lock is not taken.
+    if should_read_cache(cache_policy, cache_ttl) {
         let mut cache = cache.lock().await;
-        if let Some(value) = cache.get(&cache_key) {
-            return Ok(value.data_to_display.clone());
+        if let CacheLookup::Hit(data) = cache_lookup(
+            &mut cache,
+            cache_policy,
+            &cache_key,
+            std::time::Instant::now(),
+            cache_ttl,
+        ) {
+            return Ok(data);
         }
     }
-    let log_group_names: Vec<String> = cwl
-        .get_log_group_names()
+    let log_group_names: Vec<String> = list_log_groups()
         .await?
         .into_iter()
         .filter(|log_group_name| log_group_name_matcher.is_match(log_group_name))
         .collect();
-    let mut tasks = vec![];
-    for log_group_name in log_group_names.into_iter() {
-        let cwl = Arc::clone(&cwl);
-        let handle: JoinHandle<Vec<FilteredLogEvent>> = tokio::spawn(async move {
-            debug!(
-                "get_logs_to_display spawning to get logs for log_group_name {}",
-                log_group_name
-            );
-            let logs = cwl
-                .get_log_events(log_group_name, Some(start_time), Some(end_time), None)
-                .await
-                .unwrap();
-            return logs;
-        });
-        tasks.push(handle);
+    let mut handles = AbortOnDrop(vec![]);
+    for log_group_name in log_group_names.iter().cloned() {
+        let fetch = fetch.clone();
+        let handle: JoinHandle<Result<Vec<FilteredLogEvent>, CloudWatchLogsError>> =
+            tokio::spawn(async move {
+                debug!(
+                    "get_logs_to_display spawning to get logs for log_group_name {}",
+                    log_group_name
+                );
+                fetch(log_group_name).await
+            });
+        handles.0.push(handle);
     }
-    let mut logs: Vec<FilteredLogEvent> = try_join_all(tasks)
-        .await
-        .unwrap()
-        .into_iter()
-        .flat_map(|e| e)
-        .collect();
+    // The first failure returns here; dropping `handles` then aborts the other tasks. Nothing is cached.
+    let fetches = handles
+        .0
+        .iter_mut()
+        .zip(log_group_names.iter())
+        .map(|(handle, name)| async move { fetch_task_result(name, handle.await) });
+    let mut logs: Vec<FilteredLogEvent> = try_join_all(fetches).await?.into_iter().flatten().collect();
     logs.sort_by_key(|l| l.timestamp);
 
     trace!("logs: {:?}", logs);
@@ -785,13 +1008,17 @@ async fn get_logs_to_display(
         .collect::<Vec<String>>()
         .join("\n")
         .into();
-    if should_write_cache(cache_policy, &cache_key, Utc::now()) {
+    let utc_now = Utc::now();
+    if should_write_cache(cache_policy, cache_ttl, &cache_key, utc_now) {
         let mut cache = cache.lock().await;
-        cache.put(
+        cache_store(
+            &mut cache,
+            cache_policy,
             cache_key,
-            CacheValue {
-                data_to_display: data.clone(),
-            },
+            data.clone(),
+            std::time::Instant::now(),
+            cache_ttl,
+            utc_now,
         );
     }
     Ok(data)
@@ -829,14 +1056,17 @@ enum CloudWatchLogsMessage {
 struct CloudWatchLogsActor {
     cwl: Arc<CloudWatchLogsImpl>,
     logs_display_cache: Arc<tokio::sync::Mutex<LruCache<CacheKey, CacheValue>>>,
+    /// Time to live of the entries of `logs_display_cache`; zero disables the cache.
+    cache_ttl: std::time::Duration,
 }
 
 impl CloudWatchLogsActor {
-    fn new(cwl: CloudWatchLogsImpl) -> Self {
+    fn new(cwl: CloudWatchLogsImpl, cache_ttl: std::time::Duration) -> Self {
         let cache_capacity = Duration::hours(1).num_minutes() as usize;
         CloudWatchLogsActor {
             cwl: Arc::new(cwl),
             logs_display_cache: Arc::new(tokio::sync::Mutex::new(LruCache::new(cache_capacity))),
+            cache_ttl,
         }
     }
 
@@ -890,9 +1120,17 @@ impl CloudWatchLogsActor {
                 let matcher = LogGroupNameMatcher::new(&pattern);
                 let cwl = Arc::clone(&self.cwl);
                 let cache = Arc::clone(&self.logs_display_cache);
-                let result =
-                    get_logs_to_display(matcher, start_time, end_time, formatter, cwl, cache, cache_policy)
-                        .await;
+                let result = get_logs_to_display(
+                    matcher,
+                    start_time,
+                    end_time,
+                    formatter,
+                    cwl,
+                    cache,
+                    cache_policy,
+                    self.cache_ttl,
+                )
+                .await;
                 let _ = respond_to.send(result);
             }
         }
@@ -918,9 +1156,11 @@ pub struct CloudWatchLogsActorHandle {
 }
 
 impl CloudWatchLogsActorHandle {
-    pub fn new(cwl: CloudWatchLogsImpl) -> Self {
+    /// `cache_ttl` is how long an entry of the logs display cache is used after it was stored; zero disables
+    /// the cache. See `DEFAULT_CACHE_TTL` and `parse_cache_ttl`.
+    pub fn new(cwl: CloudWatchLogsImpl, cache_ttl: std::time::Duration) -> Self {
         let (sender, receiver) = mpsc::channel(4);
-        let actor = Arc::new(CloudWatchLogsActor::new(cwl));
+        let actor = Arc::new(CloudWatchLogsActor::new(cwl, cache_ttl));
         tokio::spawn(run_cloud_watch_logs_actor(actor, receiver));
 
         Self { sender }
@@ -1037,14 +1277,20 @@ mod tests {
         ));
     }
 
+    const TTL: std::time::Duration = std::time::Duration::from_secs(900);
+
     #[test]
     fn use_cache_policy_reads_and_writes_old_ranges_only() {
         let now = Utc.ymd(2024, 1, 1).and_hms(12, 0, 0);
         let old = cache_key_ending_at(now - Duration::hours(1));
         let recent = cache_key_ending_at(now - Duration::minutes(5));
-        assert!(should_read_cache(CachePolicy::UseCache));
-        assert!(should_write_cache(CachePolicy::UseCache, &old, now));
-        assert!(!should_write_cache(CachePolicy::UseCache, &recent, now));
+        assert!(should_read_cache(CachePolicy::UseCache, TTL));
+        assert!(should_write_cache(CachePolicy::UseCache, TTL, &old, now));
+        assert!(!should_write_cache(CachePolicy::UseCache, TTL, &recent, now));
+        // The smallest non zero ttl still enables the cache.
+        let one_ns = std::time::Duration::from_nanos(1);
+        assert!(should_read_cache(CachePolicy::UseCache, one_ns));
+        assert!(should_write_cache(CachePolicy::UseCache, one_ns, &old, now));
     }
 
     #[test]
@@ -1052,9 +1298,727 @@ mod tests {
         let now = Utc.ymd(2024, 1, 1).and_hms(12, 0, 0);
         let old = cache_key_ending_at(now - Duration::days(30));
         let recent = cache_key_ending_at(now);
-        assert!(!should_read_cache(CachePolicy::Bypass));
-        assert!(!should_write_cache(CachePolicy::Bypass, &old, now));
-        assert!(!should_write_cache(CachePolicy::Bypass, &recent, now));
+        for ttl in [TTL, std::time::Duration::ZERO] {
+            assert!(!should_read_cache(CachePolicy::Bypass, ttl));
+            assert!(!should_write_cache(CachePolicy::Bypass, ttl, &old, now));
+            assert!(!should_write_cache(CachePolicy::Bypass, ttl, &recent, now));
+        }
+    }
+
+    #[test]
+    fn zero_ttl_never_reads_or_writes() {
+        let now = Utc.ymd(2024, 1, 1).and_hms(12, 0, 0);
+        let old = cache_key_ending_at(now - Duration::days(30));
+        let zero = std::time::Duration::ZERO;
+        assert!(!should_read_cache(CachePolicy::UseCache, zero));
+        assert!(!should_write_cache(CachePolicy::UseCache, zero, &old, now));
+    }
+
+    const NS: std::time::Duration = std::time::Duration::from_nanos(1);
+
+    fn old_key(n: i64) -> (CacheKey, DateTime<Utc>) {
+        let utc_now = Utc.ymd(2024, 1, 1).and_hms(12, 0, 0);
+        (
+            cache_key_ending_at(utc_now - Duration::hours(1) - Duration::minutes(n)),
+            utc_now,
+        )
+    }
+
+    fn data(s: &'static str) -> Bytes {
+        Bytes::from_static(s.as_bytes())
+    }
+
+    fn store(
+        cache: &mut LruCache<CacheKey, CacheValue>,
+        key: &CacheKey,
+        utc_now: DateTime<Utc>,
+        d: &'static str,
+        at: std::time::Instant,
+    ) -> bool {
+        cache_store(
+            cache,
+            CachePolicy::UseCache,
+            key.clone(),
+            data(d),
+            at,
+            TTL,
+            utc_now,
+        )
+    }
+
+    fn lookup(
+        cache: &mut LruCache<CacheKey, CacheValue>,
+        key: &CacheKey,
+        now: std::time::Instant,
+    ) -> CacheLookup {
+        cache_lookup(cache, CachePolicy::UseCache, key, now, TTL)
+    }
+
+    #[test]
+    fn cache_lookup_misses_on_empty_cache() {
+        let (key, _) = old_key(0);
+        let mut cache = LruCache::new(4);
+        assert_eq!(
+            lookup(&mut cache, &key, std::time::Instant::now()),
+            CacheLookup::Miss
+        );
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn cache_lookup_hits_while_younger_than_ttl_and_does_not_extend_it() {
+        let (key, utc_now) = old_key(0);
+        let base = std::time::Instant::now();
+        let mut cache = LruCache::new(4);
+        assert!(store(&mut cache, &key, utc_now, "a", base));
+        assert_eq!(lookup(&mut cache, &key, base), CacheLookup::Hit(data("a")));
+        assert_eq!(
+            lookup(&mut cache, &key, base + TTL / 2),
+            CacheLookup::Hit(data("a"))
+        );
+        // One nanosecond younger than the ttl is still a hit.
+        assert_eq!(
+            lookup(&mut cache, &key, base + TTL - NS),
+            CacheLookup::Hit(data("a"))
+        );
+        // The earlier reads did not refresh `inserted_at`: expiry is still measured from the store.
+        assert_eq!(lookup(&mut cache, &key, base + TTL), CacheLookup::Expired);
+    }
+
+    #[test]
+    fn cache_lookup_expires_at_exactly_ttl_and_removes_the_entry() {
+        let (key, utc_now) = old_key(0);
+        let base = std::time::Instant::now();
+        let mut cache = LruCache::new(4);
+        assert!(store(&mut cache, &key, utc_now, "a", base));
+        assert_eq!(lookup(&mut cache, &key, base + TTL), CacheLookup::Expired);
+        assert_eq!(cache.len(), 0);
+        assert!(!cache.contains(&key));
+        // Afterwards it is a plain miss, even at an earlier clock reading.
+        assert_eq!(lookup(&mut cache, &key, base), CacheLookup::Miss);
+    }
+
+    #[test]
+    fn reinsert_after_expiry_resets_inserted_at() {
+        let (key, utc_now) = old_key(0);
+        let base = std::time::Instant::now();
+        let mut cache = LruCache::new(4);
+        assert!(store(&mut cache, &key, utc_now, "old", base));
+        let reinsert = base + TTL + std::time::Duration::from_secs(60);
+        assert_eq!(lookup(&mut cache, &key, reinsert), CacheLookup::Expired);
+        assert!(store(&mut cache, &key, utc_now, "new", reinsert));
+        assert_eq!(
+            lookup(&mut cache, &key, reinsert + TTL - NS),
+            CacheLookup::Hit(data("new"))
+        );
+        assert_eq!(lookup(&mut cache, &key, reinsert + TTL), CacheLookup::Expired);
+    }
+
+    #[test]
+    fn storing_over_a_live_entry_replaces_data_and_age() {
+        let (key, utc_now) = old_key(0);
+        let base = std::time::Instant::now();
+        let mut cache = LruCache::new(4);
+        assert!(store(&mut cache, &key, utc_now, "one", base));
+        assert!(store(&mut cache, &key, utc_now, "two", base + TTL / 2));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(
+            lookup(&mut cache, &key, base + TTL / 2 + TTL - NS),
+            CacheLookup::Hit(data("two"))
+        );
+    }
+
+    #[test]
+    fn zero_ttl_never_touches_the_cache() {
+        let (key, utc_now) = old_key(0);
+        let base = std::time::Instant::now();
+        let zero = std::time::Duration::ZERO;
+        let mut cache = LruCache::new(4);
+        // Nothing is stored with a zero ttl.
+        assert!(!cache_store(
+            &mut cache,
+            CachePolicy::UseCache,
+            key.clone(),
+            data("a"),
+            base,
+            zero,
+            utc_now
+        ));
+        assert_eq!(cache.len(), 0);
+        // An entry that is present is neither returned nor removed.
+        assert!(store(&mut cache, &key, utc_now, "a", base));
+        assert_eq!(
+            cache_lookup(&mut cache, CachePolicy::UseCache, &key, base, zero),
+            CacheLookup::Miss
+        );
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn bypass_never_reads_or_writes_the_cache() {
+        let (key, utc_now) = old_key(0);
+        let base = std::time::Instant::now();
+        let mut cache = LruCache::new(4);
+        assert!(!cache_store(
+            &mut cache,
+            CachePolicy::Bypass,
+            key.clone(),
+            data("a"),
+            base,
+            TTL,
+            utc_now
+        ));
+        assert_eq!(cache.len(), 0);
+        assert!(store(&mut cache, &key, utc_now, "a", base));
+        assert_eq!(
+            cache_lookup(&mut cache, CachePolicy::Bypass, &key, base, TTL),
+            CacheLookup::Miss
+        );
+        // Not even an expired entry is popped by a bypassing read.
+        assert_eq!(
+            cache_lookup(&mut cache, CachePolicy::Bypass, &key, base + TTL * 2, TTL),
+            CacheLookup::Miss
+        );
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn recent_ranges_are_not_stored() {
+        let utc_now = Utc.ymd(2024, 1, 1).and_hms(12, 0, 0);
+        let base = std::time::Instant::now();
+        let mut cache = LruCache::new(4);
+        for minutes in [0, 1, 4, 5] {
+            let key = cache_key_ending_at(utc_now - Duration::minutes(minutes));
+            assert!(!store(&mut cache, &key, utc_now, "a", base), "{} min", minutes);
+        }
+        assert_eq!(cache.len(), 0);
+        let key = cache_key_ending_at(utc_now - Duration::minutes(6));
+        assert!(store(&mut cache, &key, utc_now, "a", base));
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn lru_capacity_eviction_works_with_ttl_entries() {
+        let base = std::time::Instant::now();
+        let mut cache = LruCache::new(2);
+        let (k1, utc_now) = old_key(1);
+        let (k2, _) = old_key(2);
+        let (k3, _) = old_key(3);
+        assert!(store(&mut cache, &k1, utc_now, "1", base));
+        assert!(store(&mut cache, &k2, utc_now, "2", base));
+        // Reading k1 makes k2 the least recently used.
+        assert_eq!(lookup(&mut cache, &k1, base), CacheLookup::Hit(data("1")));
+        assert!(store(&mut cache, &k3, utc_now, "3", base));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(lookup(&mut cache, &k2, base), CacheLookup::Miss);
+        assert_eq!(lookup(&mut cache, &k1, base), CacheLookup::Hit(data("1")));
+        assert_eq!(lookup(&mut cache, &k3, base), CacheLookup::Hit(data("3")));
+        // An expired entry is removed on read and frees its slot.
+        assert_eq!(lookup(&mut cache, &k1, base + TTL), CacheLookup::Expired);
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn fetch_task_result_passes_success_through() {
+        let r: Result<Vec<u8>, CloudWatchLogsError> = fetch_task_result("g", Ok(Ok(vec![1, 2])));
+        assert_eq!(r.unwrap(), vec![1, 2]);
+    }
+
+    #[test]
+    fn fetch_task_result_wraps_a_failed_fetch_and_keeps_the_cause() {
+        let cause = CloudWatchLogsError::LiveTailStreamError("boom".to_string());
+        let err = fetch_task_result::<()>("/aws/g", Ok(Err(cause))).unwrap_err();
+        match &err {
+            CloudWatchLogsError::LogGroupFetchFailed {
+                log_group_name,
+                source,
+            } => {
+                assert_eq!(log_group_name, "/aws/g");
+                assert!(matches!(**source, CloudWatchLogsError::LiveTailStreamError(ref m) if m == "boom"));
+            }
+            other => panic!("unexpected {:?}", other),
+        }
+        let chain = error_chain(&err);
+        assert!(chain.contains("/aws/g"), "{}", chain);
+        assert!(chain.contains("boom"), "{}", chain);
+    }
+
+    #[tokio::test]
+    async fn fetch_task_result_distinguishes_panicked_and_cancelled_tasks() {
+        let panicked = tokio::spawn(async { panic!("task panic") }).await;
+        assert!(panicked.as_ref().unwrap_err().is_panic());
+        let handle = tokio::spawn(std::future::pending::<Result<(), CloudWatchLogsError>>());
+        handle.abort();
+        let cancelled = handle.await;
+        assert!(cancelled.as_ref().unwrap_err().is_cancelled());
+        for (joined, prefix) in [(panicked, "task panicked"), (cancelled, "task was cancelled")] {
+            let err = fetch_task_result::<()>("g", joined).unwrap_err();
+            match &err {
+                CloudWatchLogsError::FetchTaskFailed {
+                    log_group_name,
+                    reason,
+                } => {
+                    assert_eq!(log_group_name, "g");
+                    assert!(reason.starts_with(prefix), "{}", reason);
+                }
+                other => panic!("unexpected {:?}", other),
+            }
+            assert!(error_chain(&err).contains("g"));
+        }
+    }
+
+    // ---- get_logs_to_display_with, with a fake fetcher ----
+
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    type SharedCache = Arc<tokio::sync::Mutex<LruCache<CacheKey, CacheValue>>>;
+
+    fn new_cache() -> SharedCache {
+        Arc::new(tokio::sync::Mutex::new(LruCache::new(4)))
+    }
+
+    fn event(group: &str, millis: i64, message: &str) -> FilteredLogEvent {
+        FilteredLogEvent::new(
+            group,
+            "id",
+            Utc.timestamp_millis(millis),
+            "stream",
+            message,
+            Utc.timestamp_millis(millis),
+        )
+    }
+
+    fn all_groups(
+        names: &[&str],
+    ) -> impl FnOnce() -> std::future::Ready<Result<Vec<String>, CloudWatchLogsError>> {
+        let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        move || std::future::ready(Ok(names))
+    }
+
+    fn group_key() -> CacheKey {
+        CacheKey {
+            log_group_name_matcher: LogGroupNameMatcher::new(r"^g\d$"),
+            formatter: format_cwl_log_event::LogFormatter::new("$message").unwrap(),
+            ..old_key(0).0
+        }
+    }
+
+    /// Run the function for the old range of `old_key(0)` with the matcher `^g\d$` over `names`.
+    async fn run<F, Fut>(
+        cache: &SharedCache,
+        policy: CachePolicy,
+        ttl: std::time::Duration,
+        names: &[&str],
+        fetch: F,
+    ) -> Result<Bytes, CloudWatchLogsError>
+    where
+        F: Fn(String) -> Fut + Clone + Send + 'static,
+        Fut: Future<Output = Result<Vec<FilteredLogEvent>, CloudWatchLogsError>> + Send + 'static,
+    {
+        let key = group_key();
+        get_logs_to_display_with(
+            key.log_group_name_matcher,
+            key.time_bounds.first_event_time,
+            key.time_bounds.last_event_time,
+            key.formatter,
+            Arc::clone(cache),
+            policy,
+            ttl,
+            all_groups(names),
+            fetch,
+        )
+        .await
+    }
+
+    /// A fetcher serving `events` per group (milliseconds, message), counting calls.
+    fn serving(
+        events: &[(&str, &[(i64, &str)])],
+        calls: Arc<AtomicUsize>,
+    ) -> impl Fn(String) -> std::future::Ready<Result<Vec<FilteredLogEvent>, CloudWatchLogsError>>
+           + Clone
+           + Send
+           + 'static {
+        let events: HashMap<String, Vec<(i64, String)>> = events
+            .iter()
+            .map(|(g, es)| {
+                (
+                    g.to_string(),
+                    es.iter().map(|(t, m)| (*t, m.to_string())).collect(),
+                )
+            })
+            .collect();
+        move |group: String| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let out = events[&group].iter().map(|(t, m)| event(&group, *t, m)).collect();
+            std::future::ready(Ok(out))
+        }
+    }
+
+    const THREE: &[(&str, &[(i64, &str)])] = &[
+        ("g1", &[(1000, "a1"), (4000, "a4")]),
+        ("g2", &[(2000, "b2"), (5000, "b5")]),
+        ("g3", &[(3000, "c3"), (6000, "c6")]),
+    ];
+
+    #[tokio::test]
+    async fn get_logs_merges_matching_groups_by_timestamp() {
+        let cache = new_cache();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fetch = serving(THREE, Arc::clone(&calls));
+        // "other" does not match the matcher and is not fetched.
+        let names = ["g1", "other", "g2", "g3"];
+        let out = run(&cache, CachePolicy::UseCache, TTL, &names, fetch)
+            .await
+            .unwrap();
+        assert_eq!(out, data("a1\nb2\nc3\na4\nb5\nc6"));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(cache.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn get_logs_second_call_is_a_hit_and_does_not_fetch() {
+        let cache = new_cache();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fetch = serving(THREE, Arc::clone(&calls));
+        let names = ["g1", "g2", "g3"];
+        let first = run(&cache, CachePolicy::UseCache, TTL, &names, fetch.clone())
+            .await
+            .unwrap();
+        assert_eq!(first, data("a1\nb2\nc3\na4\nb5\nc6"));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(cache.lock().await.len(), 1);
+        let second = run(&cache, CachePolicy::UseCache, TTL, &names, fetch)
+            .await
+            .unwrap();
+        assert_eq!(second, first);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(cache.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn get_logs_cache_hit_does_not_list_log_groups() {
+        let cache = new_cache();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fetch = serving(THREE, Arc::clone(&calls));
+        let names = ["g1", "g2", "g3"];
+        run(&cache, CachePolicy::UseCache, TTL, &names, fetch.clone())
+            .await
+            .unwrap();
+        let key = group_key();
+        let listed = Arc::new(AtomicBool::new(false));
+        let listed2 = Arc::clone(&listed);
+        let hit = get_logs_to_display_with(
+            key.log_group_name_matcher,
+            key.time_bounds.first_event_time,
+            key.time_bounds.last_event_time,
+            key.formatter,
+            Arc::clone(&cache),
+            CachePolicy::UseCache,
+            TTL,
+            move || {
+                listed2.store(true, Ordering::SeqCst);
+                std::future::ready(Ok(vec![]))
+            },
+            fetch,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hit, data("a1\nb2\nc3\na4\nb5\nc6"));
+        assert!(!listed.load(Ordering::SeqCst));
+    }
+
+    /// Fails for the group `bad` with a recognizable cause, serves the others.
+    fn failing_for(
+        bad: &'static str,
+        calls: Arc<AtomicUsize>,
+    ) -> impl Fn(String) -> std::future::Ready<Result<Vec<FilteredLogEvent>, CloudWatchLogsError>>
+           + Clone
+           + Send
+           + 'static {
+        move |group: String| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            if group == bad {
+                std::future::ready(Err(CloudWatchLogsError::LiveTailStreamError(
+                    "root cause".to_string(),
+                )))
+            } else {
+                std::future::ready(Ok(vec![event(&group, 1000, "ok")]))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn get_logs_one_failing_group_fails_the_read_and_caches_nothing() {
+        let cache = new_cache();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let names = ["g1", "g2", "g3"];
+        let err = run(
+            &cache,
+            CachePolicy::UseCache,
+            TTL,
+            &names,
+            failing_for("g2", Arc::clone(&calls)),
+        )
+        .await
+        .unwrap_err();
+        match &err {
+            CloudWatchLogsError::LogGroupFetchFailed {
+                log_group_name,
+                source,
+            } => {
+                assert_eq!(log_group_name, "g2");
+                assert!(
+                    matches!(**source, CloudWatchLogsError::LiveTailStreamError(ref m) if m == "root cause")
+                );
+            }
+            other => panic!("unexpected {:?}", other),
+        }
+        assert!(error_chain(&err).contains("root cause"));
+        assert_eq!(cache.lock().await.len(), 0);
+
+        // A retry with a healthy fetcher fetches every group again and stores the result.
+        let calls2 = Arc::new(AtomicUsize::new(0));
+        let ok = run(
+            &cache,
+            CachePolicy::UseCache,
+            TTL,
+            &names,
+            serving(THREE, Arc::clone(&calls2)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok, data("a1\nb2\nc3\na4\nb5\nc6"));
+        assert_eq!(calls2.load(Ordering::SeqCst), 3);
+        assert_eq!(cache.lock().await.len(), 1);
+    }
+
+    /// Sets the flag when dropped.
+    struct SetOnDrop(Arc<AtomicBool>);
+
+    impl Drop for SetOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    async fn eventually(flag: &AtomicBool) -> bool {
+        for _ in 0..100 {
+            if flag.load(Ordering::SeqCst) {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        flag.load(Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    async fn get_logs_failure_aborts_the_sibling_fetches() {
+        let cache = new_cache();
+        let completed = Arc::new(AtomicBool::new(false));
+        let dropped = [Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false))];
+        let fetch = {
+            let (completed, dropped) = (Arc::clone(&completed), dropped.clone());
+            move |group: String| {
+                let (completed, dropped) = (Arc::clone(&completed), dropped.clone());
+                async move {
+                    match group.as_str() {
+                        "g1" => Err(CloudWatchLogsError::LiveTailStreamError(
+                            "fast failure".to_string(),
+                        )),
+                        other => {
+                            let i = if other == "g2" { 0 } else { 1 };
+                            let _guard = SetOnDrop(Arc::clone(&dropped[i]));
+                            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                            completed.store(true, Ordering::SeqCst);
+                            Ok(vec![])
+                        }
+                    }
+                }
+            }
+        };
+        let names = ["g1", "g2", "g3"];
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            run(&cache, CachePolicy::UseCache, TTL, &names, fetch),
+        )
+        .await
+        .expect("the read must fail promptly instead of waiting for the slow groups");
+        match result.unwrap_err() {
+            CloudWatchLogsError::LogGroupFetchFailed { log_group_name, .. } => {
+                assert_eq!(log_group_name, "g1")
+            }
+            other => panic!("unexpected {:?}", other),
+        }
+        for d in &dropped {
+            assert!(eventually(d).await, "a sibling fetch was not aborted");
+        }
+        assert!(!completed.load(Ordering::SeqCst));
+        assert_eq!(cache.lock().await.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn get_logs_panicking_fetch_is_an_error_not_a_panic_and_caches_nothing() {
+        let cache = new_cache();
+        let fetch = |group: String| async move {
+            if group == "g2" {
+                panic!("fetcher panic (expected in this test)");
+            }
+            Ok(vec![event(&group, 1000, "ok")])
+        };
+        let names = ["g1", "g2", "g3"];
+        match run(&cache, CachePolicy::UseCache, TTL, &names, fetch)
+            .await
+            .unwrap_err()
+        {
+            CloudWatchLogsError::FetchTaskFailed {
+                log_group_name,
+                reason,
+            } => {
+                assert_eq!(log_group_name, "g2");
+                assert!(reason.starts_with("task panicked"), "{}", reason);
+            }
+            other => panic!("unexpected {:?}", other),
+        }
+        assert_eq!(cache.lock().await.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn get_logs_zero_ttl_and_bypass_always_fetch_and_never_touch_the_cache() {
+        let names = ["g1", "g2", "g3"];
+        for (policy, ttl) in [
+            (CachePolicy::UseCache, std::time::Duration::ZERO),
+            (CachePolicy::Bypass, TTL),
+            (CachePolicy::Bypass, std::time::Duration::ZERO),
+        ] {
+            let cache = new_cache();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let fetch = serving(THREE, Arc::clone(&calls));
+            for round in 1..=2 {
+                let out = run(&cache, policy, ttl, &names, fetch.clone()).await.unwrap();
+                assert_eq!(out, data("a1\nb2\nc3\na4\nb5\nc6"));
+                assert_eq!(calls.load(Ordering::SeqCst), 3 * round, "{:?} {:?}", policy, ttl);
+                assert_eq!(cache.lock().await.len(), 0);
+            }
+            // The lock is never taken: holding it does not block the call.
+            let guard = cache.lock().await;
+            let out = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                run(&cache, policy, ttl, &names, fetch.clone()),
+            )
+            .await
+            .expect("must not wait for the cache lock");
+            assert!(out.is_ok());
+            drop(guard);
+        }
+    }
+
+    #[tokio::test]
+    async fn get_logs_does_not_hold_the_cache_lock_while_fetching() {
+        let cache = new_cache();
+        let cache2 = Arc::clone(&cache);
+        let fetch = move |group: String| {
+            let cache = Arc::clone(&cache2);
+            async move {
+                // Would deadlock (time out below) if the caller held the lock across the fetch.
+                let _lock = cache.lock().await;
+                Ok(vec![event(&group, 1000, "ok")])
+            }
+        };
+        let names = ["g1", "g2"];
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            run(&cache, CachePolicy::UseCache, TTL, &names, fetch),
+        )
+        .await
+        .expect("the cache lock was held across the fetch");
+        assert!(out.is_ok());
+    }
+
+    #[tokio::test]
+    async fn abort_on_drop_aborts_unfinished_tasks() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let guard_flag = Arc::clone(&flag);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let started2 = Arc::clone(&started);
+        let handle = tokio::spawn(async move {
+            let _guard = SetOnDrop(guard_flag);
+            started2.notify_one();
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        });
+        started.notified().await;
+        assert!(!flag.load(Ordering::SeqCst));
+        drop(AbortOnDrop(vec![handle]));
+        assert!(eventually(&flag).await, "the task was not aborted");
+    }
+
+    #[tokio::test]
+    async fn abort_on_drop_after_completion_does_nothing() {
+        let mut handles = AbortOnDrop(vec![tokio::spawn(async { 7 })]);
+        assert_eq!((&mut handles.0[0]).await.unwrap(), 7);
+        drop(handles);
+        drop(AbortOnDrop::<()>(vec![]));
+    }
+
+    #[test]
+    fn entry_at_exactly_ttl_is_expired_and_one_nanosecond_younger_is_fresh() {
+        let inserted_at = std::time::Instant::now();
+        let ns = std::time::Duration::from_nanos(1);
+        assert!(!is_expired(inserted_at, inserted_at, TTL));
+        assert!(!is_expired(inserted_at, inserted_at + TTL - ns, TTL));
+        assert!(is_expired(inserted_at, inserted_at + TTL, TTL));
+        assert!(is_expired(inserted_at, inserted_at + TTL + ns, TTL));
+        assert!(is_expired(inserted_at, inserted_at + TTL * 100, TTL));
+        // A clock reading before the insertion (cannot happen with a monotonic clock) is age zero.
+        assert!(!is_expired(inserted_at + TTL, inserted_at, TTL));
+        // Zero ttl: always expired.
+        assert!(is_expired(inserted_at, inserted_at, std::time::Duration::ZERO));
+    }
+
+    #[test]
+    fn parse_cache_ttl_accepts_seconds_and_suffixes() {
+        use std::time::Duration as D;
+        assert_eq!(parse_cache_ttl("900"), Ok(D::from_secs(900)));
+        assert_eq!(parse_cache_ttl("1"), Ok(D::from_secs(1)));
+        assert_eq!(parse_cache_ttl("0"), Ok(D::ZERO));
+        assert_eq!(parse_cache_ttl("00"), Ok(D::ZERO));
+        assert_eq!(parse_cache_ttl("0s"), Ok(D::ZERO));
+        assert_eq!(parse_cache_ttl("0d"), Ok(D::ZERO));
+        assert_eq!(parse_cache_ttl("30s"), Ok(D::from_secs(30)));
+        assert_eq!(parse_cache_ttl("15m"), Ok(D::from_secs(900)));
+        assert_eq!(parse_cache_ttl("2h"), Ok(D::from_secs(7200)));
+        assert_eq!(parse_cache_ttl("1d"), Ok(D::from_secs(86400)));
+        assert_eq!(parse_cache_ttl("365d"), Ok(D::from_secs(365 * 86400)));
+        assert_eq!(parse_cache_ttl("0015m"), Ok(D::from_secs(900)));
+        assert_eq!(parse_cache_ttl("3650d"), Ok(MAX_CACHE_TTL));
+        assert_eq!(DEFAULT_CACHE_TTL, parse_cache_ttl("15m").unwrap());
+    }
+
+    #[test]
+    fn parse_cache_ttl_rejects_malformed_values() {
+        for bad in [
+            "", "s", "m", "h", "d", "-1", "-1s", "+5", "+5m", "1.5", "1.5h", "1e3", "1 5", " 15m", "15m ",
+            " 900", "900 ", "\n900", "15M", "2H", "30S", "1D", "15min", "15ms", "1w", "1y", "15x", "m15",
+            "1m1s", "１５", "0x10", "--5", "∞", "never", "off",
+        ] {
+            assert!(parse_cache_ttl(bad).is_err(), "{:?} must be rejected", bad);
+        }
+    }
+
+    #[test]
+    fn parse_cache_ttl_rejects_overflow_and_values_above_the_maximum() {
+        assert!(parse_cache_ttl("99999999999d").is_err());
+        assert!(parse_cache_ttl("18446744073709551615").is_err()); // u64::MAX seconds
+        assert!(parse_cache_ttl("18446744073709551616").is_err()); // does not fit u64
+        assert!(parse_cache_ttl("18446744073709551615d").is_err()); // multiplication overflows
+        assert!(parse_cache_ttl("999999999999999999999999").is_err());
+        assert!(parse_cache_ttl("3651d").is_err());
+        assert!(parse_cache_ttl("87601h").is_err());
+        assert!(parse_cache_ttl("5256001m").is_err());
+        assert!(parse_cache_ttl("315360001").is_err());
+        assert!(parse_cache_ttl("3650d").is_ok());
+        assert!(parse_cache_ttl("87600h").is_ok());
+        assert!(parse_cache_ttl("315360000").is_ok());
     }
 
     #[test]
