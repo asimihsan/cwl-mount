@@ -748,7 +748,7 @@ dependencies = [
 
 [[package]]
 name = "cwl-lib"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "aws-config",
  "aws-sdk-cloudwatchlogs",
@@ -768,7 +768,7 @@ dependencies = [
 
 [[package]]
 name = "cwl-mount"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "clap",
@@ -910,7 +910,7 @@ dependencies = [
 
 [[package]]
 name = "fuse"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "jiff",
 ]

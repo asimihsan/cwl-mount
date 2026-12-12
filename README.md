@@ -380,8 +380,8 @@ and pull them in.
 Linux with RPM (built on and tested with Amazon Linux 2023):
 
 ```
-wget https://github.com/asimihsan/cwl-mount/releases/download/v0.1.2/cwl-mount-0.1.2-1-x86_64.rpm
-dnf install ./cwl-mount-0.1.2-1-x86_64.rpm
+wget https://github.com/asimihsan/cwl-mount/releases/download/v0.2.0/cwl-mount-0.2.0-1-x86_64.rpm
+dnf install ./cwl-mount-0.2.0-1-x86_64.rpm
 cwl-mount --help
 ```
 
@@ -389,8 +389,8 @@ Linux with DEB (built on Debian 12; tested on Debian 12 and Ubuntu 22.04 and 24.
 so it needs a package built there):
 
 ```
-wget https://github.com/asimihsan/cwl-mount/releases/download/v0.1.2/cwl-mount-0.1.2-1-x86_64.deb
-apt -y install ./cwl-mount-0.1.2-1-x86_64.deb
+wget https://github.com/asimihsan/cwl-mount/releases/download/v0.2.0/cwl-mount-0.2.0-1-x86_64.deb
+apt -y install ./cwl-mount-0.2.0-1-x86_64.deb
 cwl-mount --help
 ```
 
@@ -401,8 +401,8 @@ Mac:
 brew install macfuse
 
 mkdir $HOME/bin
-wget https://github.com/asimihsan/cwl-mount/releases/download/v0.1.2/cwl-mount-0.1.2-darwin-x64_64.tar.gz
-tar xvf cwl-mount-0.1.2-darwin-x64_64.tar.gz --directory $HOME/bin
+wget https://github.com/asimihsan/cwl-mount/releases/download/v0.2.0/cwl-mount-0.2.0-darwin-x64_64.tar.gz
+tar xvf cwl-mount-0.2.0-darwin-x64_64.tar.gz --directory $HOME/bin
 $HOME/bin/cwl-mount --help
 ```
 
