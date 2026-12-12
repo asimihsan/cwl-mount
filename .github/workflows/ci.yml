@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  # Every push to any branch (so a feature branch is tested before a pull request exists), every pull request
+  # (also from forks, whose pushes do not run here) and manual runs. A same-repo pull request therefore runs
+  # twice, once for the push and once for the merge commit; that is deliberate: the two test different commits
+  # (the branch head and its merge with the base), and the extra run costs only minutes. Doc-only changes are
+  # not excluded either, so every change gets the same checks.
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+# Cancel a run when a newer one starts for the same ref. A push run has github.ref refs/heads/<branch> and a
+# pull request run refs/pull/<n>/merge, so the two never cancel each other, while two pushes to one branch (or
+# two updates of one pull request) do cancel the older run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+# The Rust toolchain is not set here: mise reads it from rust-toolchain.toml, the same file rustup and the
+# Dockerfiles use. `mise run toolchain` (a dependency of every task below) fails if rustc disagrees with it.
+# Third party actions are pinned by commit SHA; the comment names the release.
+jobs:
+  lint-and-test:
+    name: Lint, unit tests and cargo deny
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install libfuse3 development files
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends fuse3 libfuse3-dev pkg-config
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        with:
+          version: "2026.12.6" # mise itself; see README.md "Development setup with mise"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src
+      - run: mise run check
+
+  build-production:
+    name: Production build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install libfuse3 development files
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends fuse3 libfuse3-dev pkg-config
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        with:
+          version: "2026.12.6" # mise itself; see README.md "Development setup with mise"
+          install_args: rust
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src
+      - run: mise run build-production
+      - name: The binary links libfuse3 and not libfuse2
+        # check-libfuse3.sh fails with a clear message if libfuse2 is linked or libfuse3 is not, in either order.
+        run: ./check-libfuse3.sh src/target/production/cwl-mount
+
+  ministack:
+    name: Integration tests against Ministack
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install libfuse3 development files
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends fuse3 libfuse3-dev pkg-config
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        with:
+          version: "2026.12.6" # mise itself; see README.md "Development setup with mise"
+          install_args: rust
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src
+      - name: Run the tests (starts the pinned Ministack container, no AWS credentials involved)
+        env:
+          CONTAINER_RUNTIME: docker
+        run: mise run test-ministack

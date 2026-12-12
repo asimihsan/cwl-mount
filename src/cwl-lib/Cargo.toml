@@ -21,6 +21,3 @@ regexes = { path = "../regexes" }
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["full"] }
 tracing = "0.1.44"
-
-[dev-dependencies]
-tokio-test = "0.4.6"

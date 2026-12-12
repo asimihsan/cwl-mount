@@ -6,8 +6,8 @@
 <h4 align="center">Mount AWS CloudWatch logs as a file system.</h4>
 
 <p align="center">
-  <a href="https://cirrus-ci.com/github/asimihsan/cwl-mount">
-    <img src="https://api.cirrus-ci.com/github/asimihsan/cwl-mount.svg"
+  <a href="https://github.com/skaylink-stefan-heitmueller/cwl-mount/actions/workflows/ci.yml">
+    <img src="https://github.com/skaylink-stefan-heitmueller/cwl-mount/actions/workflows/ci.yml/badge.svg"
          alt="Build Status">
   </a>
 </p>
@@ -447,7 +447,7 @@ AWS_REGION=us-west-2
 
 ### Building from source
 
-Install a Rust toolchain (the version in `src/rust-toolchain.toml` is selected automatically by `rustup`), a C
+Install a Rust toolchain (the version in `rust-toolchain.toml` is selected automatically by `rustup`), a C
 compiler, `pkg-config` and the libfuse3 development files, and no libfuse2 development files:
 
 ```
@@ -462,6 +462,74 @@ cd src && cargo build --profile production
 The `fuser` dependency is built with its `libfuse3` feature, so the build fails if `fuse3.pc` is not found, rather
 than falling back to libfuse2. `build_deb.sh` and `build_rpm.sh` also fail if the resulting binary does not link
 libfuse3 (or links libfuse2).
+
+### Development setup with mise
+
+[mise](https://mise.jdx.dev) installs the pinned tools and runs the common commands. The Rust version is not
+repeated in `mise.toml`: mise reads it from `rust-toolchain.toml` in the repository root, which is also what
+plain `rustup`, the Dockerfiles and CI use. (Plain `rustup` works without mise: `cargo` anywhere in the
+repository selects the toolchain in `rust-toolchain.toml`, also from `src/`.)
+
+```
+curl https://mise.run | sh   # or see https://mise.jdx.dev/getting-started.html
+mise trust && mise install   # Rust (with rustfmt and clippy) and cargo-deny
+mise tasks                   # list the tasks
+mise run check               # toolchain check, rustfmt, clippy, unit tests, cargo deny
+```
+
+The system packages for building (a C compiler, `pkg-config`, `libfuse3-dev`) are still needed, see above.
+
+| Task | Runs |
+| --- | --- |
+| `mise run build` | `cargo build --workspace` |
+| `mise run build-production` | `cargo build --workspace --profile production` |
+| `mise run test` | `cargo test --workspace`: unit tests; offline, needs no AWS account and no containers |
+| `mise run test-ministack` | the Ministack integration tests, see below |
+| `mise run lint` | `cargo fmt --check` and `cargo clippy --workspace --all-targets` |
+| `mise run fmt` | `cargo fmt` |
+| `mise run deny` | `cargo deny check` |
+| `mise run check` | `lint`, `test` and `deny` |
+
+Every task first runs `scripts/check-toolchain.sh`, which fails if `rustc` is not the version in
+`rust-toolchain.toml` (mise sets `RUSTUP_TOOLCHAIN`, which rustup ranks above that file) or if a Dockerfile's
+`VERSION_RUST` differs. To change the toolchain, change `channel` in `rust-toolchain.toml` and `ARG VERSION_RUST`
+in `Dockerfile.debian` and `Dockerfile.amazonlinux2023` together.
+
+### Integration tests against Ministack
+
+`mise run test-ministack` (or `scripts/ministack-test.sh` directly) starts [Ministack](https://github.com/ministackorg/ministack),
+a local AWS emulator, in a container (podman or docker, whichever is installed; set `CONTAINER_RUNTIME` to choose),
+runs the real CloudWatch Logs code paths against it, and removes the container when done. No AWS account or
+credentials are involved. The image is pinned by tag and digest in the script (`MINISTACK_IMAGE` overrides it).
+It listens on the first free port from 4566 (`MINISTACK_PORT` sets one).
+
+These tests are `#[ignore]`d, so a plain `cargo test` never runs them and stays offline. They refuse to run unless
+`CWL_MOUNT_MINISTACK_ENDPOINT` is `http://localhost`, `http://127.0.0.1` or `http://[::1]` (optional port, plain
+http only, no user info or path), `AWS_ENDPOINT_URL` is the same, the credentials are the dummy `test`/`test`,
+`AWS_PROFILE` is unset and `AWS_CONFIG_FILE` and `AWS_SHARED_CREDENTIALS_FILE` are unset or `/dev/null`.
+The script sets all of this. The SDK honours `AWS_ENDPOINT_URL`, so no production code changed. To use a Ministack you
+started yourself:
+
+```
+export CWL_MOUNT_MINISTACK_ENDPOINT=http://127.0.0.1:4566 AWS_ENDPOINT_URL=http://127.0.0.1:4566 \
+       AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test \
+       AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null
+unset AWS_PROFILE
+cd src && cargo test -p cwl-lib -p cwl-mount --test ministack -- --ignored
+```
+
+Live tail (`StartLiveTail`) is not covered: the SDK sends it to a `stream-` prefixed host name
+(`stream-<endpoint host>`), which does not resolve to Ministack without a hosts entry, so it can only be tested
+against real AWS.
+
+### Continuous integration
+
+`.github/workflows/ci.yml` runs on GitHub Actions on every push to any branch, every pull request and on demand:
+lint, unit tests and `cargo deny` (`mise run check`), the production build (checked for `libfuse3` with
+`check-libfuse3.sh`), and the Ministack tests. It uses the same mise tasks as above. There is no macOS job: the
+old macOS build script targets an obsolete SDK, and it is not known that `fuser`'s `libfuse3` feature builds
+against macFUSE. The packaging builds (deb and rpm through the Dockerfiles, and mac) are not run in CI yet (the
+deb and mac builds were partly in the former Cirrus setup); release builds are manual, see `release.sh`.
 
 ### Building RPM
 

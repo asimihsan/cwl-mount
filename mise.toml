@@ -1,0 +1,64 @@
+# Development environment and tasks, see "Development setup with mise" in README.md.
+#   mise install        installs the pinned tools
+#   mise tasks          lists the tasks
+#   mise run check      lint, unit tests and cargo deny
+
+[settings]
+# The Rust toolchain is NOT pinned here. mise reads `channel`, `components` and `profile` from
+# rust-toolchain.toml in this directory, the single source of truth that plain rustup, the Dockerfiles and CI
+# also use. (mise only searches the current directory and its parents for it, which is why the file lives in the
+# repository root.) mise sets RUSTUP_TOOLCHAIN, which rustup ranks above rust-toolchain.toml; the `toolchain`
+# task below fails if the two ever disagree.
+idiomatic_version_file_enable_tools = ["rust"]
+
+[tools]
+"cargo:cargo-deny" = "0.22.3"
+
+[tasks.toolchain]
+description = "Check that rustc matches rust-toolchain.toml and the Dockerfiles"
+run = "scripts/check-toolchain.sh"
+
+[tasks.build]
+description = "Build the workspace (debug)"
+depends = ["toolchain"]
+dir = "src"
+run = "cargo build --workspace"
+
+[tasks.build-production]
+description = "Build the release binary with the production profile (needs libfuse3-dev and pkg-config)"
+depends = ["toolchain"]
+dir = "src"
+run = "cargo build --workspace --profile production"
+
+[tasks.test]
+description = "Unit tests; offline, no AWS and no containers (Ministack tests are #[ignore]d)"
+depends = ["toolchain"]
+dir = "src"
+run = "cargo test --workspace"
+
+[tasks.test-ministack]
+description = "Integration tests against a pinned Ministack container (podman or docker), no real AWS"
+depends = ["toolchain"]
+run = "scripts/ministack-test.sh"
+
+[tasks.fmt]
+description = "Format the code"
+depends = ["toolchain"]
+dir = "src"
+run = "cargo fmt"
+
+[tasks.lint]
+description = "rustfmt check and clippy"
+depends = ["toolchain"]
+dir = "src"
+run = ["cargo fmt --check", "cargo clippy --workspace --all-targets"]
+
+[tasks.deny]
+description = "cargo deny check (advisories, licenses, bans, sources)"
+depends = ["toolchain"]
+dir = "src"
+run = "cargo deny check"
+
+[tasks.check]
+description = "lint, test and deny (not test-ministack, which needs a container runtime)"
+depends = ["lint", "test", "deny"]

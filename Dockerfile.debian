@@ -1,9 +1,9 @@
 # Debian 12 "bookworm" (oldstable, supported) rather than 13 "trixie": the .deb is linked against the
 # build image's glibc, so building on the older release keeps it installable on both.
 ARG DEBIAN_VERSION=bookworm-20261123-slim
-# The Rust toolchain used for every build. Keep in sync with `channel` in src/rust-toolchain.toml: rustup
-# prefers that file over `rustup default` for anything built inside src/, so if they differed the pin here
-# would silently not apply (and rustup would download the other version during the build).
+# The Rust toolchain used for every build. Keep in sync with `channel` in rust-toolchain.toml: rustup
+# prefers that file (found in the copied repository root, also when building in src/) over `rustup default`, so
+# if they differed the pin here would silently not apply (and rustup would download the other version).
 ARG VERSION_RUST=1.100.1
 
 # -----------------------------------------------------------------------------

@@ -1,0 +1,12 @@
+[toolchain]
+# Pinned to the toolchain the dependencies were verified with, so local builds, mise (mise.toml reads this file),
+# Docker (VERSION_RUST in Dockerfile.debian and Dockerfile.amazonlinux2023) and CI agree. Keep these in sync;
+# scripts/check-toolchain.sh (run by the mise tasks) verifies that the active compiler matches `channel`.
+# This file lives in the repository root, not in src/: mise only looks for it in the current directory and its
+# parents, and rustup also searches parents, so plain `cargo` in src/ still finds it. rustup prefers this file
+# over `rustup default`, so a different `channel` here would defeat the Docker pin. The minimum supported
+# version is `rust-version` in the crates' Cargo.toml. The fuzz crate explicitly uses `cargo +nightly fuzz`,
+# which overrides this file.
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

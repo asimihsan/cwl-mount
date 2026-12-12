@@ -2214,38 +2214,6 @@ mod tests {
     }
 
     #[test]
-    fn test_list_log_groups() {
-        let tps = 5;
-        let region = Some("us-west-2");
-        let cwl: CloudWatchLogsImpl = tokio_test::block_on(CloudWatchLogsImpl::new(tps, region));
-        let res = tokio_test::block_on(cwl.get_log_group_names()).unwrap();
-        res.iter().for_each(|l| println!("{}", l));
-    }
-
-    #[test]
-    fn test_get_log_events() {
-        let tps = 5;
-        let region = Some("us-west-2");
-        let cwl: CloudWatchLogsImpl = tokio_test::block_on(CloudWatchLogsImpl::new(tps, region));
-        let log_group_name = "babynames-preprod-log-group-syslog".to_string();
-        let start_time = Some(utc(2021, 11, 26, 1, 0, 0));
-        let end_time = Some(utc(2021, 11, 26, 21, 0, 0));
-        let res =
-            tokio_test::block_on(cwl.get_log_events(log_group_name, start_time, end_time, None)).unwrap();
-        res.iter().for_each(|l| println!("{:?}", l.message));
-    }
-
-    #[test]
-    fn get_time_bounds_for_log_group() {
-        let tps = 5;
-        let region = Some("us-west-2");
-        let cwl: CloudWatchLogsImpl = tokio_test::block_on(CloudWatchLogsImpl::new(tps, region));
-        let log_group_name = "babynames-preprod-log-group-syslog".to_string();
-        let res = tokio_test::block_on(cwl.get_first_event_time_for_log_group(log_group_name)).unwrap();
-        println!("{:?}", res);
-    }
-
-    #[test]
     fn normalize_arn_prefers_log_group_arn_and_strips_suffix() {
         assert_eq!(
             normalize_log_group_arn(
