@@ -4,5 +4,6 @@ set -euxo pipefail
 
 BASEDIR=$(realpath "$(dirname "$0")")
 
-yum -y localinstall "${BASEDIR}"/pkg/cwl-mount-0.1.2-1-x86_64.rpm
-/usr/bin/cwl-mount /tmp/foo --log-group-name babynames-preprod-log-group-syslog
+dnf -y install "${BASEDIR}"/pkg/cwl-mount-0.2.0-1-x86_64.rpm
+/usr/bin/cwl-mount --help
+/usr/bin/cwl-mount --region us-west-2 mount --log-group-name babynames-preprod-log-group-syslog /tmp/foo

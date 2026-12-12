@@ -3,16 +3,15 @@
  * SPDX-License-Identifier: Apache-2.0.
  */
 
-use chrono::DateTime;
-use chrono::Datelike;
-use chrono::Duration;
-use chrono::TimeZone;
-use chrono::Utc;
+use jiff::SignedDuration;
+use jiff::Timestamp;
+use jiff::civil::Date;
+use jiff::tz::Offset;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Copy)]
 pub struct TimeBounds {
-    pub start_time: DateTime<Utc>,
-    pub end_time: DateTime<Utc>,
+    pub start_time: Timestamp,
+    pub end_time: Timestamp,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
@@ -57,10 +56,12 @@ const YEAR_SHIFT: u32 = 20;
 const YEAR_BITS: u32 = 21;
 const DEPTH_SHIFT: u32 = 41;
 
-/// The largest year of a tree. The inode could hold years up to 2^21 - 1, but chrono dates stop at
-/// 262,143 (`chrono::NaiveDate::MAX`), so that is the limit: every minute file of every year up to this one
-/// has valid `TimeBounds`.
-pub const MAX_YEAR: i32 = 262_143;
+/// The largest year of a tree. The inode could hold years up to 2^21 - 1, but jiff dates stop at year 9999
+/// (`jiff::civil::Date::MAX`). Moreover a jiff `Timestamp` stops earlier still, at 9999-12-30T22:00:00.999999999Z
+/// (`Timestamp::MAX` leaves room for any UTC offset), so the last part of year 9999 has no `TimeBounds`. The
+/// limit is therefore the last year that is entirely representable, 9998: every minute file of every year up
+/// to this one has valid `TimeBounds`.
+pub const MAX_YEAR: i32 = 9998;
 const _: () = assert!(MAX_YEAR < 1 << YEAR_BITS);
 
 /// A node of the virtual tree, decoded from an inode. Nothing of the tree is stored; nodes are derived
@@ -157,9 +158,21 @@ impl Node {
         match self {
             Node::Tail => Some(FileType::Tail),
             Node::Minute(y, m, d, i) => {
-                let just_under_one_minute = Duration::minutes(1) - Duration::nanoseconds(1);
-                let start_time = Utc.ymd_opt(y, m, d).single()?.and_hms_opt(i / 60, i % 60, 0)?;
-                let end_time = start_time.checked_add_signed(just_under_one_minute)?;
+                let just_under_one_minute = SignedDuration::new(59, 999_999_999);
+                let date = Date::new(
+                    i16::try_from(y).ok()?,
+                    i8::try_from(m).ok()?,
+                    i8::try_from(d).ok()?,
+                )
+                .ok()?;
+                // `Date::at` panics on an hour above 23, so check the minute of the day first.
+                let (hour, minute) = (i / 60, i % 60);
+                if i >= MINUTES_PER_DAY {
+                    return None;
+                }
+                let start = date.at(i8::try_from(hour).ok()?, i8::try_from(minute).ok()?, 0, 0);
+                let start_time = Offset::UTC.to_timestamp(start).ok()?;
+                let end_time = start_time.checked_add(just_under_one_minute).ok()?;
                 Some(FileType::File(TimeBounds { start_time, end_time }))
             }
             _ => Some(FileType::Directory),
@@ -428,8 +441,13 @@ impl FileTree {
 
 /// The file tree for the years touched by `start_time..=end_time`. Constant time: only the first and last
 /// year are stored.
-pub fn create_file_tree_for_time_range(start_time: DateTime<Utc>, end_time: DateTime<Utc>) -> FileTree {
-    FileTree::new(start_time.year(), end_time.year())
+pub fn create_file_tree_for_time_range(start_time: Timestamp, end_time: Timestamp) -> FileTree {
+    FileTree::new(utc_year(start_time), utc_year(end_time))
+}
+
+/// The calendar year of an instant, in UTC.
+fn utc_year(time: Timestamp) -> i32 {
+    Offset::UTC.to_datetime(time).year() as i32
 }
 
 /// Buffer of formatted, newline terminated lines waiting to be read from the live tail file.
@@ -488,29 +506,45 @@ impl LineBuffer {
 mod tests {
     use std::collections::HashSet;
 
-    use chrono::Datelike;
-    use chrono::Duration;
-    use chrono::TimeZone;
-    use chrono::Utc;
+    use jiff::SignedDuration;
+    use jiff::Timestamp;
+    use jiff::civil::Date;
+    use jiff::tz::Offset;
 
+    use super::MAX_YEAR;
+    use super::Node;
     use super::days_in_month;
     use super::is_leap_year;
-    use super::Node;
-    use super::MAX_YEAR;
-    use crate::create_file_tree_for_time_range;
     use crate::FileTree;
     use crate::FileType;
     use crate::FileWithFileKey;
     use crate::LineBuffer;
-    use crate::TimeBounds;
     use crate::NOCACHE_DIR_NAME;
     use crate::NOCACHE_INODE_BIT;
     use crate::ROOT_INODE;
     use crate::TAIL_FILE_NAME;
+    use crate::TimeBounds;
+    use crate::create_file_tree_for_time_range;
+
+    /// The instant of a UTC calendar date and time of day.
+    fn utc(year: i16, month: i8, day: i8, hour: i8, minute: i8, second: i8) -> Timestamp {
+        Offset::UTC
+            .to_timestamp(Date::new(year, month, day).unwrap().at(hour, minute, second, 0))
+            .unwrap()
+    }
+
+    /// The calendar year of an instant, in UTC, taken from jiff directly (not from `utc_year`).
+    fn year_of(time: Timestamp) -> i16 {
+        Offset::UTC.to_datetime(time).date().year()
+    }
+
+    fn days(days: i64) -> SignedDuration {
+        SignedDuration::from_hours(24 * days)
+    }
 
     fn small_tree() -> FileTree {
-        let start_time = Utc.ymd(2020, 1, 1).and_hms(0, 0, 0);
-        let end_time = Utc.ymd(2020, 1, 2).and_hms(0, 0, 0);
+        let start_time = utc(2020, 1, 1, 0, 0, 0);
+        let end_time = utc(2020, 1, 2, 0, 0, 0);
         create_file_tree_for_time_range(start_time, end_time)
     }
 
@@ -566,21 +600,24 @@ mod tests {
     fn tail_is_absent_under_nocache() {
         let tree = small_tree();
         let nocache_dir = walk(&tree, &["nocache"]).unwrap();
-        assert!(tree
-            .list_children(&nocache_dir)
-            .iter()
-            .all(|f| f.file.file_type != FileType::Tail));
-        assert!(tree
-            .get_child_for_inode(nocache_dir.inode(), TAIL_FILE_NAME)
-            .is_none());
+        assert!(
+            tree.list_children(&nocache_dir)
+                .iter()
+                .all(|f| f.file.file_type != FileType::Tail)
+        );
+        assert!(
+            tree.get_child_for_inode(nocache_dir.inode(), TAIL_FILE_NAME)
+                .is_none()
+        );
         assert!(walk(&tree, &["nocache", NOCACHE_DIR_NAME]).is_none());
         // The tail file and the root are not reachable with the nocache bit either.
         let tail = walk(&tree, &[TAIL_FILE_NAME]).unwrap();
         assert!(tree.get_file_by_inode(tail.inode() | NOCACHE_INODE_BIT).is_none());
         assert!(tree.get_file_by_inode(1 | NOCACHE_INODE_BIT).is_none());
-        assert!(tree
-            .get_file_by_inode(nocache_dir.inode() | NOCACHE_INODE_BIT)
-            .is_none());
+        assert!(
+            tree.get_file_by_inode(nocache_dir.inode() | NOCACHE_INODE_BIT)
+                .is_none()
+        );
     }
 
     #[test]
@@ -620,9 +657,10 @@ mod tests {
         assert_eq!(again.file.inode, f.file.inode);
         // Unknown inodes stay unknown with or without the bit.
         assert!(tree.get_file_by_inode(u64::MAX >> 2).is_none());
-        assert!(tree
-            .get_file_by_inode(NOCACHE_INODE_BIT | (u64::MAX >> 4))
-            .is_none());
+        assert!(
+            tree.get_file_by_inode(NOCACHE_INODE_BIT | (u64::MAX >> 4))
+                .is_none()
+        );
         assert!(tree.get_file_by_inode(0).is_none());
         assert!(tree.get_file_by_inode(4).is_none());
         assert!(tree.get_file_by_inode(u64::MAX).is_none());
@@ -636,10 +674,11 @@ mod tests {
         let tail = tree.get_child_for_inode(1, TAIL_FILE_NAME).unwrap();
         assert_eq!(tail.file.file_type, FileType::Tail);
         assert_eq!(tail.file.name, "tail");
-        assert!(tree
-            .list_root()
-            .iter()
-            .any(|f| f.file.file_type == FileType::Tail));
+        assert!(
+            tree.list_root()
+                .iter()
+                .any(|f| f.file.file_type == FileType::Tail)
+        );
         // Not a directory: no children.
         assert!(tree.get_child_for_inode(tail.inode(), "2020").is_none());
         assert!(tree.list_children(&tail).is_empty());
@@ -660,32 +699,34 @@ mod tests {
     type OracleEntry = (String, Option<TimeBounds>);
 
     /// An independent model of the namespace in depth first order: years, then `nocache` (listing the years
-    /// again), then `tail`. It walks chrono dates with plain loops and shares no code with the tree (not
-    /// `days_in_month`, `list_children`, `lookup` or the inode encoding), so it can catch mistakes in them.
-    fn oracle(first_year: i32, last_year: i32) -> impl Iterator<Item = OracleEntry> {
-        let just_under_one_minute = Duration::minutes(1) - Duration::nanoseconds(1);
+    /// again), then `tail`. It generates jiff civil dates with plain nested loops and shares no code with the
+    /// tree (not `days_in_month`, `list_children`, `lookup` or the inode encoding), so it can catch mistakes
+    /// in them. Minute bounds are built from civil date times (`HH:MM:00.000000000` and `HH:MM:59.999999999`),
+    /// not by adding a duration.
+    fn oracle(first_year: i16, last_year: i16) -> impl Iterator<Item = OracleEntry> {
         let view = move |prefix: &'static str| {
             (first_year..=last_year).flat_map(move |year| {
-                let months = (1..=12u32).flat_map(move |month| {
+                let months = (1..=12i8).flat_map(move |month| {
                     let mut entries: Vec<OracleEntry> =
                         vec![(format!("{}{}/{:02}", prefix, year, month), None)];
-                    let mut date = chrono::NaiveDate::from_ymd(year, month, 1);
-                    while date.month() == month {
-                        let day_path = format!("{}{}/{:02}/{:02}", prefix, year, month, date.day());
+                    let last_day = Date::new(year, month, 1).unwrap().last_of_month().day();
+                    for day in 1..=last_day {
+                        let date = Date::new(year, month, day).unwrap();
+                        let day_path = format!("{}{}/{:02}/{:02}", prefix, year, month, day);
                         entries.push((day_path.clone(), None));
-                        for hour in 0..24 {
-                            for minute in 0..60 {
-                                let start_time = Utc.from_utc_datetime(&date.and_hms(hour, minute, 0));
+                        for hour in 0..24i8 {
+                            for minute in 0..60i8 {
+                                let start_time =
+                                    Offset::UTC.to_timestamp(date.at(hour, minute, 0, 0)).unwrap();
+                                let end_time = Offset::UTC
+                                    .to_timestamp(date.at(hour, minute, 59, 999_999_999))
+                                    .unwrap();
                                 entries.push((
                                     format!("{}/{:02}-{:02}", day_path, hour, minute),
-                                    Some(TimeBounds {
-                                        start_time,
-                                        end_time: start_time + just_under_one_minute,
-                                    }),
+                                    Some(TimeBounds { start_time, end_time }),
                                 ));
                             }
                         }
-                        date = date.succ();
                     }
                     entries
                 });
@@ -727,11 +768,11 @@ mod tests {
     }
 
     #[test]
-    fn tree_matches_independent_chrono_oracle_for_2023_2024() {
+    fn tree_matches_independent_jiff_oracle_for_2023_2024() {
         // 2023 (normal) and 2024 (leap): covers the year boundary and Feb 29. The window itself only
         // decides the years.
-        let start = Utc.ymd(2023, 6, 1).and_hms(0, 0, 0);
-        let end = Utc.ymd(2024, 6, 1).and_hms(0, 0, 0);
+        let start = utc(2023, 6, 1, 0, 0, 0);
+        let end = utc(2024, 6, 1, 0, 0, 0);
         let tree = create_file_tree_for_time_range(start, end);
         assert_eq!((tree.start_year(), tree.end_year()), (2023, 2024));
         let mut expected = oracle(2023, 2024);
@@ -763,8 +804,8 @@ mod tests {
     #[test]
     fn default_window_has_the_old_node_count() {
         // A 365 day window crossing two calendar years (2025, 2026): 730 days.
-        let end = Utc.ymd(2026, 12, 12).and_hms(7, 0, 0);
-        let start = end - Duration::days(365);
+        let end = utc(2026, 12, 12, 7, 0, 0);
+        let start = end - days(365);
         let tree = create_file_tree_for_time_range(start, end);
         assert_eq!((tree.start_year(), tree.end_year()), (2025, 2026));
         let mut count = 1u64; // root
@@ -854,15 +895,90 @@ mod tests {
         let f = walk(&tree, &["2024", "02", "29", "23-59"]).unwrap();
         match f.file.file_type {
             FileType::File(b) => {
-                assert_eq!(b.start_time, Utc.ymd(2024, 2, 29).and_hms(23, 59, 0));
+                assert_eq!(b.start_time, utc(2024, 2, 29, 23, 59, 0));
                 assert_eq!(
                     b.end_time,
-                    Utc.ymd(2024, 2, 29).and_hms_nano(23, 59, 59, 999_999_999)
+                    Offset::UTC
+                        .to_timestamp(Date::new(2024, 2, 29).unwrap().at(23, 59, 59, 999_999_999))
+                        .unwrap()
                 );
             }
             other => panic!("{:?}", other),
         }
         assert!(walk(&tree, &["2024", "02", "30"]).is_none());
+    }
+
+    fn minute_bounds(tree: &FileTree, path: &[&str]) -> TimeBounds {
+        match walk(tree, path).unwrap().file.file_type {
+            FileType::File(b) => b,
+            other => panic!("{:?}", other),
+        }
+    }
+
+    /// Whole milliseconds since the epoch, floored (as `cwl_lib::timestamp_millis`).
+    fn floor_millis(time: Timestamp) -> i128 {
+        time.as_nanosecond().div_euclid(1_000_000)
+    }
+
+    #[test]
+    fn minute_end_bound_across_midnight_month_and_year_end() {
+        let tree = FileTree::new(2023, 2024);
+        // (path of the last minute of a day, path of the first minute of the next day)
+        let cases: [([&str; 4], [&str; 4]); 4] = [
+            (["2023", "12", "31", "23-59"], ["2024", "01", "01", "00-00"]),
+            (["2024", "02", "28", "23-59"], ["2024", "02", "29", "00-00"]),
+            (["2024", "02", "29", "23-59"], ["2024", "03", "01", "00-00"]),
+            (["2023", "06", "30", "23-59"], ["2023", "07", "01", "00-00"]),
+        ];
+        for (last, next) in cases {
+            let b = minute_bounds(&tree, &last);
+            let n = minute_bounds(&tree, &next);
+            assert_eq!(
+                (b.end_time - b.start_time).as_nanos(),
+                59_999_999_999,
+                "{:?}",
+                last
+            );
+            assert_eq!(
+                n.start_time.as_nanosecond() - b.end_time.as_nanosecond(),
+                1,
+                "{:?} -> {:?}",
+                last,
+                next
+            );
+            assert_eq!(
+                floor_millis(b.end_time),
+                floor_millis(b.start_time) + 59_999,
+                "{:?}",
+                last
+            );
+        }
+        // Explicit calendar values.
+        let b = minute_bounds(&tree, &["2023", "12", "31", "23-59"]);
+        assert_eq!(b.start_time, utc(2023, 12, 31, 23, 59, 0));
+        assert_eq!(
+            b.end_time,
+            Offset::UTC
+                .to_timestamp(Date::new(2023, 12, 31).unwrap().at(23, 59, 59, 999_999_999))
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn consecutive_minutes_are_contiguous_within_a_day() {
+        let tree = FileTree::new(2024, 2024);
+        let mut previous: Option<TimeBounds> = None;
+        for h in 0..24 {
+            for m in 0..60 {
+                let name = format!("{:02}-{:02}", h, m);
+                let b = minute_bounds(&tree, &["2024", "02", "29", &name]);
+                assert_eq!((b.end_time - b.start_time).as_nanos(), 59_999_999_999);
+                if let Some(p) = previous {
+                    assert_eq!(b.start_time.as_nanosecond() - p.end_time.as_nanosecond(), 1);
+                }
+                previous = Some(b);
+            }
+        }
     }
 
     #[test]
@@ -877,7 +993,7 @@ mod tests {
         check(Node::Root);
         check(Node::NocacheDir);
         check(Node::Tail);
-        for y in [0, 1, 1970, 2024, 2025, 9999, MAX_YEAR] {
+        for y in [0, 1, 1970, 2024, 2025, MAX_YEAR - 1, MAX_YEAR] {
             check(Node::Year(y));
             for m in 1..=12 {
                 check(Node::Month(y, m));
@@ -1006,9 +1122,11 @@ mod tests {
         assert!(tree.list_children(&minute).is_empty());
         let other = FileTree::new(2026, 2026);
         assert!(other.get_file_by_inode(minute.inode()).is_none());
-        assert!(other
-            .get_file_by_inode(minute.inode() | NOCACHE_INODE_BIT)
-            .is_none());
+        assert!(
+            other
+                .get_file_by_inode(minute.inode() | NOCACHE_INODE_BIT)
+                .is_none()
+        );
         assert!(tree.get_child_for_inode(0xdead_beef, "2025").is_none());
         // Day 31 of a 30 day month encodes fine but does not exist.
         assert!(tree.get_file_by_inode(Node::Day(2025, 4, 31).encode()).is_none());
@@ -1066,27 +1184,24 @@ mod tests {
 
     #[test]
     fn year_boundaries_follow_the_window() {
-        let end = Utc.ymd(2026, 1, 1).and_hms(0, 0, 0);
-        let tree = create_file_tree_for_time_range(end - Duration::days(365), end);
+        let end = utc(2026, 1, 1, 0, 0, 0);
+        let tree = create_file_tree_for_time_range(end - days(365), end);
         assert_eq!((tree.start_year(), tree.end_year()), (2025, 2026));
-        assert_eq!(end.year(), 2026);
+        assert_eq!(year_of(end), 2026);
         // Future days of the end year exist, as they always have.
         assert!(walk(&tree, &["2026", "12", "31", "23-59"]).is_some());
         assert!(walk(&tree, &["2024", "12", "31"]).is_none());
         assert!(walk(&tree, &["2027"]).is_none());
         // Single year window.
-        let t = create_file_tree_for_time_range(
-            Utc.ymd(2024, 2, 1).and_hms(0, 0, 0),
-            Utc.ymd(2024, 2, 2).and_hms(0, 0, 0),
-        );
+        let t = create_file_tree_for_time_range(utc(2024, 2, 1, 0, 0, 0), utc(2024, 2, 2, 0, 0, 0));
         assert_eq!(names(&t.list_root()), vec!["2024", "nocache", "tail"]);
     }
 
     #[test]
     fn creating_the_default_tree_is_fast() {
-        let end_time = Utc::now();
+        let end_time = Timestamp::now();
         let start = std::time::Instant::now();
-        let tree = create_file_tree_for_time_range(end_time - Duration::days(365), end_time);
+        let tree = create_file_tree_for_time_range(end_time - days(365), end_time);
         assert!(
             start.elapsed() < std::time::Duration::from_millis(100),
             "{:?}",
@@ -1099,28 +1214,57 @@ mod tests {
     // ---- limits and rejection of malformed inodes ----
 
     #[test]
-    fn max_year_is_chromes_limit_and_the_whole_last_year_is_constructible() {
-        assert_eq!(MAX_YEAR, chrono::naive::MAX_DATE.year());
+    fn max_year_is_the_last_entirely_representable_jiff_year_and_the_whole_last_year_is_constructible() {
+        // jiff dates reach year 9999, but instants stop at 9999-12-30T22:00:00.999999999Z, so the last year
+        // of a tree is 9998, which fits the 21 bit year field.
+        assert_eq!(MAX_YEAR, i32::from(Date::MAX.year()) - 1);
         assert!(MAX_YEAR < 1 << super::YEAR_BITS);
-        assert!(Utc.ymd_opt(MAX_YEAR, 12, 31).single().is_some());
-        assert!(Utc.ymd_opt(MAX_YEAR + 1, 1, 1).single().is_none());
+        let max_year = MAX_YEAR as i16;
+        assert!(
+            Offset::UTC
+                .to_timestamp(Date::new(max_year, 12, 31).unwrap().at(23, 59, 59, 999_999_999))
+                .is_ok()
+        );
+        assert!(
+            Offset::UTC
+                .to_timestamp(Date::new(max_year + 1, 12, 31).unwrap().at(23, 59, 59, 0))
+                .is_err()
+        );
+        assert!(
+            Offset::UTC
+                .to_timestamp(Date::new(max_year + 1, 1, 1).unwrap().at(0, 0, 0, 0))
+                .is_ok()
+        );
         // The last minute of the last year has bounds.
         let last = Node::Minute(MAX_YEAR, 12, 31, 1439).file_type().unwrap();
         match last {
             FileType::File(b) => {
-                assert_eq!(b.start_time.year(), MAX_YEAR);
+                assert_eq!(year_of(b.start_time), max_year);
                 assert_eq!(
-                    b.end_time - b.start_time,
-                    Duration::minutes(1) - Duration::nanoseconds(1)
+                    b.end_time.duration_since(b.start_time),
+                    SignedDuration::new(59, 999_999_999)
                 );
             }
             other => panic!("{:?}", other),
         }
-        // Beyond what chrono can represent there is no type, and no panic.
-        assert!(Node::Minute(MAX_YEAR + 1, 1, 1, 0).file_type().is_none());
+        // Beyond what a jiff instant can represent there is no type, and no panic: the end of year 9999 and
+        // years above 9999 or below `i16`.
+        assert!(Node::Minute(MAX_YEAR + 1, 12, 31, 1439).file_type().is_none());
+        assert!(Node::Minute(MAX_YEAR + 1, 1, 1, 0).file_type().is_some());
+        assert!(Node::Minute(10_000, 1, 1, 0).file_type().is_none());
+        assert!(Node::Minute(i32::MAX, 1, 1, 0).file_type().is_none());
+        assert!(Node::Minute(-1, 1, 1, 0).file_type().is_some());
+        assert!(Node::Minute(i32::MIN, 1, 1, 0).file_type().is_none());
         assert!(Node::Minute(2025, 2, 30, 0).file_type().is_none());
         assert!(Node::Minute(2025, 1, 1, 1440).file_type().is_none());
         assert!(Node::Minute(2025, 13, 1, 0).file_type().is_none());
+        assert!(Node::Minute(2025, 0, 1, 0).file_type().is_none());
+        assert!(Node::Minute(2025, 1, 0, 0).file_type().is_none());
+        assert!(
+            Node::Minute(2025, u32::MAX, u32::MAX, u32::MAX)
+                .file_type()
+                .is_none()
+        );
     }
 
     #[test]
@@ -1156,15 +1300,18 @@ mod tests {
         assert_eq!(tree.list_children(&root).len(), MAX_YEAR as usize + 1 + 2);
         // Years above the limit do not exist, even though their bits fit the inode.
         assert!(walk(&tree, &[&(MAX_YEAR + 1).to_string()]).is_none());
-        assert!(tree
-            .get_file_by_inode(super::pack(1, MAX_YEAR + 1, 0, 0, 0))
-            .is_none());
-        assert!(tree
-            .get_file_by_inode(super::pack(4, MAX_YEAR + 1, 1, 1, 0))
-            .is_none());
-        assert!(tree
-            .get_file_by_inode(super::pack(1, (1 << super::YEAR_BITS) - 1, 0, 0, 0))
-            .is_none());
+        assert!(
+            tree.get_file_by_inode(super::pack(1, MAX_YEAR + 1, 0, 0, 0))
+                .is_none()
+        );
+        assert!(
+            tree.get_file_by_inode(super::pack(4, MAX_YEAR + 1, 1, 1, 0))
+                .is_none()
+        );
+        assert!(
+            tree.get_file_by_inode(super::pack(1, (1 << super::YEAR_BITS) - 1, 0, 0, 0))
+                .is_none()
+        );
     }
 
     #[test]
@@ -1224,22 +1371,25 @@ mod tests {
                 assert_rejected(&tree, super::pack(4, year, 2, day, 0), "feb day minute");
             }
             assert!(tree.get_file_by_inode(super::pack(3, year, 2, last, 0)).is_some());
-            assert!(tree
-                .get_file_by_inode(super::pack(4, year, 2, last, 1439))
-                .is_some());
+            assert!(
+                tree.get_file_by_inode(super::pack(4, year, 2, last, 1439))
+                    .is_some()
+            );
         }
         // Day 31 of 30 day months.
         for month in [4, 6, 9, 11] {
             assert_rejected(&tree, super::pack(3, 2024, month, 31, 0), "day 31");
             assert_rejected(&tree, super::pack(4, 2024, month, 31, 5), "day 31 minute");
-            assert!(tree
-                .get_file_by_inode(super::pack(3, 2024, month, 30, 0))
-                .is_some());
+            assert!(
+                tree.get_file_by_inode(super::pack(3, 2024, month, 30, 0))
+                    .is_some()
+            );
         }
         for month in [1, 3, 5, 7, 8, 10, 12] {
-            assert!(tree
-                .get_file_by_inode(super::pack(3, 2024, month, 31, 0))
-                .is_some());
+            assert!(
+                tree.get_file_by_inode(super::pack(3, 2024, month, 31, 0))
+                    .is_some()
+            );
         }
     }
 
@@ -1320,9 +1470,10 @@ mod tests {
             Node::decode(NOCACHE_INODE_BIT | super::pack(1, 2024, 0, 0, 0)),
             None
         );
-        assert!(tree
-            .get_file_by_inode(NOCACHE_INODE_BIT | super::pack(1, 2024, 0, 0, 0))
-            .is_some());
+        assert!(
+            tree.get_file_by_inode(NOCACHE_INODE_BIT | super::pack(1, 2024, 0, 0, 0))
+                .is_some()
+        );
     }
 
     #[test]

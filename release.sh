@@ -5,14 +5,14 @@ set -euxo pipefail
 BASEDIR=$(realpath "$(dirname "$0")")
 export DOCKER_BUILDKIT=0
 
-docker build . --file Dockerfile.amazonlinux2 --tag cwl-mount-al2:latest
+docker build . --file Dockerfile.amazonlinux2023 --tag cwl-mount-al2023:latest
 docker run \
     --privileged \
     --interactive \
     --tty \
     --volume "$BASEDIR:/workspace" \
     --workdir /workspace \
-    cwl-mount-al2:latest ./build_rpm.sh
+    cwl-mount-al2023:latest ./build_rpm.sh
 
 docker build . --file Dockerfile.debian --tag cwl-mount-debian:latest
 docker run \
