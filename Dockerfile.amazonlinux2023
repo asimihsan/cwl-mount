@@ -1,8 +1,8 @@
 # Amazon Linux 2023 (the successor of the end-of-life Amazon Linux 2). Uses dnf, glibc 2.34 and libfuse3 only.
 ARG AMAZON_LINUX_VERSION=2023.12.20261211.0
-# The Rust toolchain used for every build. Keep in sync with `channel` in src/rust-toolchain.toml: rustup
-# prefers that file over `rustup default` for anything built inside src/, so if they differed the pin here
-# would silently not apply (and rustup would download the other version during the build).
+# The Rust toolchain used for every build. Keep in sync with `channel` in rust-toolchain.toml: rustup
+# prefers that file (found in the copied repository root, also when building in src/) over `rustup default`, so
+# if they differed the pin here would silently not apply (and rustup would download the other version).
 ARG VERSION_RUST=1.100.1
 
 # -----------------------------------------------------------------------------
