@@ -1,4 +1,6 @@
-ARG DEBIAN_VERSION=stable-slim
+# Must match the release the .deb is built on (Dockerfile.debian, Debian 12 "bookworm"): the binary links
+# libfuse3.so.3 (package libfuse3-3), which newer releases do not ship (Debian 13 has libfuse3.so.4).
+ARG DEBIAN_VERSION=bookworm-slim
 
 FROM public.ecr.aws/debian/debian:$DEBIAN_VERSION as base
 
@@ -7,7 +9,8 @@ RUN apt -y update && \
     ca-certificates \
     less \
     libcap2-bin \
-    libfuse-dev \
+    fuse3 \
+    libfuse3-3 \
     tmux \
     uuid \
     vim-tiny && \
@@ -15,8 +18,8 @@ RUN apt -y update && \
     apt autoremove -y && \
     apt clean && \
     rm -rf /var/lib/apt/lists/*
-COPY pkg/cwl-mount-0.1.2-1-x86_64.deb .
-RUN dpkg -i cwl-mount-0.1.2-1-x86_64.deb && \
-    rm -f cwl-mount-0.1.2-1-x86_64.deb
+COPY pkg/cwl-mount-0.2.0-1-x86_64.deb .
+RUN dpkg -i cwl-mount-0.2.0-1-x86_64.deb && \
+    rm -f cwl-mount-0.2.0-1-x86_64.deb
 COPY start.sh .
 ENTRYPOINT ["/bin/bash", "start.sh"]

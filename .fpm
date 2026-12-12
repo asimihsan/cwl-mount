@@ -1,7 +1,7 @@
 --input-type dir
 --name cwl-mount
 --license "Apache License 2.0"
---version 0.1.2
+--version 0.2.0
 --architecture native
 --description "Mount AWS CloudWatch logs as a file system"
 --url "https://github.com/asimihsan/cwl-mount"

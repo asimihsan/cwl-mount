@@ -1,6 +1,3 @@
-#[macro_use]
-extern crate derivative;
-
 macro_rules! regex {
     ($re:literal $(,)?) => {{
         static RE: once_cell::sync::OnceCell<regex::Regex> = once_cell::sync::OnceCell::new();
@@ -57,15 +54,34 @@ pub fn validate_regex(regex: String) -> Result<(), String> {
     }
 }
 
-#[derive(Derivative)]
-#[derivative(Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone)]
 pub struct LogGroupNameMatcher {
     original_regex: String,
-
-    #[derivative(Debug = "ignore")]
-    #[derivative(PartialEq = "ignore")]
-    #[derivative(Hash = "ignore")]
     matcher: regex::Regex,
+}
+
+// Manual impls: only `original_regex` takes part in Debug, equality and hashing;
+// the compiled `matcher` is derived from it.
+impl std::fmt::Debug for LogGroupNameMatcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LogGroupNameMatcher")
+            .field("original_regex", &self.original_regex)
+            .finish()
+    }
+}
+
+impl PartialEq for LogGroupNameMatcher {
+    fn eq(&self, other: &Self) -> bool {
+        self.original_regex == other.original_regex
+    }
+}
+
+impl Eq for LogGroupNameMatcher {}
+
+impl std::hash::Hash for LogGroupNameMatcher {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.original_regex.hash(state);
+    }
 }
 
 impl LogGroupNameMatcher {
@@ -111,5 +127,48 @@ mod tests {
     fn test_valid_cwl_log_group_name_does_not_match_too_long() {
         let log_group_name: String = (0..1000).map(|_| "a").collect();
         assert!(!valid_cwl_log_group_name(log_group_name));
+    }
+
+    fn hash_of(m: &LogGroupNameMatcher) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        m.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    #[test]
+    fn matchers_with_the_same_pattern_are_equal_and_hash_equal() {
+        let a = LogGroupNameMatcher::new("^/aws/lambda/.*$");
+        let b = LogGroupNameMatcher::new("^/aws/lambda/.*$");
+        assert_eq!(a, b);
+        assert_eq!(hash_of(&a), hash_of(&b));
+        assert_eq!(a, a.clone());
+        assert_eq!(hash_of(&a), hash_of(&a.clone()));
+    }
+
+    #[test]
+    fn matchers_with_different_patterns_differ() {
+        let a = LogGroupNameMatcher::new("a+");
+        let b = LogGroupNameMatcher::new("a*");
+        assert_ne!(a, b);
+        assert_ne!(hash_of(&a), hash_of(&b));
+    }
+
+    #[test]
+    fn matcher_debug_shows_only_the_original_regex() {
+        let m = LogGroupNameMatcher::new("^/aws/(lambda|ecs)$");
+        let debug = format!("{:?}", m);
+        assert_eq!(
+            debug,
+            r#"LogGroupNameMatcher { original_regex: "^/aws/(lambda|ecs)$" }"#
+        );
+        assert!(!debug.contains("matcher:"));
+    }
+
+    #[test]
+    fn matcher_matches_unanchored() {
+        let m = LogGroupNameMatcher::new("lambda");
+        assert!(m.is_match("/aws/lambda/fn"));
+        assert!(!m.is_match("/aws/ecs/svc"));
     }
 }
