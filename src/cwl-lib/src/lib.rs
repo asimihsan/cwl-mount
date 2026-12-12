@@ -3,22 +3,18 @@
  * SPDX-License-Identifier: Apache-2.0.
  */
 
-#[macro_use]
-extern crate derivative;
-
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use aws_config::{BehaviorVersion, Region};
-use aws_sdk_cloudwatchlogs::error::DisplayErrorContext;
 use aws_sdk_cloudwatchlogs::Client;
+use aws_sdk_cloudwatchlogs::error::DisplayErrorContext;
 use bytes::Bytes;
-use chrono::DateTime;
-use chrono::Duration;
-use chrono::TimeZone;
-use chrono::Utc;
 use format_cwl_log_event::FilteredLogEvent;
 use futures::future::try_join_all;
+use jiff::SignedDuration;
+use jiff::Timestamp;
 use leaky_bucket::RateLimiter;
 use lru::LruCache;
 use regexes::LogGroupNameMatcher;
@@ -141,6 +137,35 @@ pub fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
     DisplayErrorContext(err).to_string()
 }
 
+/// Milliseconds since the epoch as an instant, or `None` if out of range (service data must not panic).
+/// jiff instants span the years -9999 to 9999.
+fn timestamp_from_millis(millis: i64) -> Option<Timestamp> {
+    Timestamp::from_millisecond(millis).ok()
+}
+
+/// The instant of a live tail event time. A missing or out-of-range value (service data must not panic or
+/// drop the event) becomes the epoch; the flag is `true` in that case so that the caller can log it.
+fn live_tail_timestamp(millis: Option<i64>) -> (Timestamp, bool) {
+    match millis.and_then(timestamp_from_millis) {
+        Some(time) => (time, false),
+        None => (Timestamp::UNIX_EPOCH, true),
+    }
+}
+
+/// Whole milliseconds since the epoch, for the FilterLogEvents request bounds. Sub-millisecond digits are
+/// dropped towards the past (floor), also before the epoch.
+fn timestamp_millis(time: Timestamp) -> i64 {
+    time.as_nanosecond().div_euclid(1_000_000) as i64
+}
+
+/// Names of the log groups that have one; groups without a name are skipped, as in `get_log_groups`.
+fn log_group_names(log_groups: &[aws_sdk_cloudwatchlogs::types::LogGroup]) -> Vec<String> {
+    log_groups
+        .iter()
+        .filter_map(|log_group| log_group.log_group_name().map(str::to_string))
+        .collect()
+}
+
 fn convert_to_filtered_log_event(
     log_group_name: impl Into<std::string::String>,
     value: aws_sdk_cloudwatchlogs::types::FilteredLogEvent,
@@ -152,7 +177,11 @@ fn convert_to_filtered_log_event(
         )),
     }?;
     let ingestion_time = match value.ingestion_time {
-        Some(ingestion_time) => Ok(chrono::Utc.timestamp_millis(ingestion_time)),
+        Some(ingestion_time) => timestamp_from_millis(ingestion_time).ok_or_else(|| {
+            CloudWatchLogsError::FailedToConvertCloudWatchFilteredLogEvent(
+                "ingestion_time out of range".to_string(),
+            )
+        }),
         None => Err(CloudWatchLogsError::FailedToConvertCloudWatchFilteredLogEvent(
             "ingestion_time missing".to_string(),
         )),
@@ -170,7 +199,11 @@ fn convert_to_filtered_log_event(
         )),
     }?;
     let timestamp = match value.timestamp {
-        Some(timestamp) => Ok(chrono::Utc.timestamp_millis(timestamp)),
+        Some(timestamp) => timestamp_from_millis(timestamp).ok_or_else(|| {
+            CloudWatchLogsError::FailedToConvertCloudWatchFilteredLogEvent(
+                "timestamp out of range".to_string(),
+            )
+        }),
         None => Err(CloudWatchLogsError::FailedToConvertCloudWatchFilteredLogEvent(
             "timestamp missing".to_string(),
         )),
@@ -304,8 +337,8 @@ fn find_exact_log_group<'a>(
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct TimeBounds {
-    pub first_event_time: DateTime<Utc>,
-    pub last_event_time: DateTime<Utc>,
+    pub first_event_time: Timestamp,
+    pub last_event_time: Timestamp,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
@@ -322,14 +355,17 @@ struct CacheValue {
     pub inserted_at: std::time::Instant,
 }
 
-#[derive(Derivative)]
-#[derivative(Clone, Debug)]
+#[derive(Clone)]
 pub struct CloudWatchLogsImpl {
-    #[derivative(Debug = "ignore")]
     client: aws_sdk_cloudwatchlogs::Client,
-
-    #[derivative(Debug = "ignore")]
     rate_limiter: Arc<RateLimiter>,
+}
+
+// Manual impl: the client (config, credentials) and the rate limiter must never be printed.
+impl std::fmt::Debug for CloudWatchLogsImpl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CloudWatchLogsImpl").finish()
+    }
 }
 
 impl CloudWatchLogsImpl {
@@ -386,10 +422,7 @@ impl CloudWatchLogsImpl {
             if log_groups.is_empty() {
                 break;
             }
-            log_groups
-                .into_iter()
-                .map(|log_group| log_group.log_group_name().unwrap().to_string())
-                .for_each(|log_group| result.push(log_group));
+            result.extend(log_group_names(log_groups));
             if resp.next_token.is_none() {
                 break;
             }
@@ -605,26 +638,47 @@ impl CloudWatchLogsImpl {
                     return TailSessionOutcome::Ended {
                         received_update,
                         lasted: started.elapsed(),
-                    }
+                    };
                 }
                 Some(StartLiveTailResponseStream::SessionUpdate(update)) => {
                     received_update = true;
                     let sampled = update.session_metadata().map(|m| m.sampled()).unwrap_or(false);
                     if sampled && !warned_sampled {
                         warned_sampled = true;
-                        warn!("live tail session is sampled: the event rate exceeds the service limit and some events are being dropped");
+                        warn!(
+                            "live tail session is sampled: the event rate exceeds the service limit and some events are being dropped"
+                        );
                     }
                     for e in update.session_results() {
                         let identifier = e.log_group_identifier().unwrap_or_default();
                         let log_group_name = log_group_name_for_identifier(log_groups, identifier);
-                        let timestamp = Utc.timestamp_millis(e.timestamp().unwrap_or_default());
-                        let ingestion_time = Utc.timestamp_millis(e.ingestion_time().unwrap_or_default());
+                        // Missing or out-of-range service values fall back to the epoch rather than panicking
+                        // or dropping the event; each is logged.
+                        let stream_name = e.log_stream_name().unwrap_or_default();
+                        let (timestamp, timestamp_bad) = live_tail_timestamp(e.timestamp());
+                        if timestamp_bad {
+                            warn!(
+                                "live tail event in log group {} stream {} has a missing or out-of-range timestamp ({:?} ms); using the epoch",
+                                log_group_name,
+                                stream_name,
+                                e.timestamp()
+                            );
+                        }
+                        let (ingestion_time, ingestion_bad) = live_tail_timestamp(e.ingestion_time());
+                        if ingestion_bad {
+                            warn!(
+                                "live tail event in log group {} stream {} has a missing or out-of-range ingestion time ({:?} ms); using the epoch",
+                                log_group_name,
+                                stream_name,
+                                e.ingestion_time()
+                            );
+                        }
                         let log_event = format_cwl_log_event::FilteredLogEvent::new(
                             &log_group_name,
                             // Live tail events do not carry an event ID.
                             "",
                             ingestion_time,
-                            e.log_stream_name().unwrap_or_default(),
+                            stream_name,
                             e.message().unwrap_or_default(),
                             timestamp,
                         );
@@ -642,8 +696,8 @@ impl CloudWatchLogsImpl {
     pub async fn get_log_events(
         &self,
         log_group_name: String,
-        start_time: Option<DateTime<Utc>>,
-        end_time: Option<DateTime<Utc>>,
+        start_time: Option<Timestamp>,
+        end_time: Option<Timestamp>,
         limit: Option<i32>,
     ) -> Result<Vec<FilteredLogEvent>, CloudWatchLogsError> {
         const LOGS_BATCH_SIZE: i32 = 10_000;
@@ -660,10 +714,10 @@ impl CloudWatchLogsImpl {
                 .limit(LOGS_BATCH_SIZE as i32)
                 .set_next_token(next_token);
             if let Some(start_time) = start_time {
-                req = req.start_time(start_time.timestamp_millis());
+                req = req.start_time(timestamp_millis(start_time));
             }
             if let Some(end_time) = end_time {
-                req = req.end_time(end_time.timestamp_millis());
+                req = req.end_time(timestamp_millis(end_time));
             }
             let resp = match req.send().await {
                 Ok(inner) => Ok(inner),
@@ -688,9 +742,10 @@ impl CloudWatchLogsImpl {
     pub async fn get_first_event_time_for_log_group(
         &self,
         log_group_name: String,
-    ) -> Result<Option<DateTime<Utc>>, CloudWatchLogsError> {
-        let search_window: chrono::Duration = Duration::days(365 * 5);
-        let last_event_time = Utc::now();
+    ) -> Result<Option<Timestamp>, CloudWatchLogsError> {
+        // 5 * 365 days of 24 hours (not calendar years).
+        let search_window = SignedDuration::from_hours(24 * 365 * 5);
+        let last_event_time = Timestamp::now();
         let mut first_event_time = last_event_time - search_window;
         let log_group_name = log_group_name.into();
         let log_events = self
@@ -723,8 +778,9 @@ pub enum CachePolicy {
 /// Only ranges that ended more than this many minutes ago are cached, so recently ingested events are not missed.
 const CACHEABLE_AFTER_MINUTES: i64 = 5;
 
-fn is_cacheable(cache_key: &CacheKey, now: DateTime<Utc>) -> bool {
-    now - cache_key.time_bounds.last_event_time > Duration::minutes(CACHEABLE_AFTER_MINUTES)
+fn is_cacheable(cache_key: &CacheKey, now: Timestamp) -> bool {
+    now.duration_since(cache_key.time_bounds.last_event_time)
+        > SignedDuration::from_mins(CACHEABLE_AFTER_MINUTES)
 }
 
 /// The default time to live of an entry of the logs display cache.
@@ -785,7 +841,7 @@ fn should_write_cache(
     policy: CachePolicy,
     ttl: std::time::Duration,
     cache_key: &CacheKey,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> bool {
     policy == CachePolicy::UseCache && !ttl.is_zero() && is_cacheable(cache_key, now)
 }
@@ -840,7 +896,7 @@ fn cache_store(
     data: Bytes,
     now: std::time::Instant,
     ttl: std::time::Duration,
-    utc_now: DateTime<Utc>,
+    utc_now: Timestamp,
 ) -> bool {
     if !should_write_cache(policy, ttl, &key, utc_now) {
         return false;
@@ -901,8 +957,8 @@ impl<T> Drop for AbortOnDrop<T> {
 #[instrument(level = "debug", skip(cwl, cache))]
 async fn get_logs_to_display(
     log_group_name_matcher: LogGroupNameMatcher,
-    start_time: DateTime<Utc>,
-    end_time: DateTime<Utc>,
+    start_time: Timestamp,
+    end_time: Timestamp,
     formatter: format_cwl_log_event::LogFormatter,
     cwl: Arc<CloudWatchLogsImpl>,
     cache: Arc<tokio::sync::Mutex<LruCache<CacheKey, CacheValue>>>,
@@ -935,8 +991,8 @@ async fn get_logs_to_display(
 /// one log group (run in its own spawned task).
 async fn get_logs_to_display_with<L, LFut, F, Fut>(
     log_group_name_matcher: LogGroupNameMatcher,
-    start_time: DateTime<Utc>,
-    end_time: DateTime<Utc>,
+    start_time: Timestamp,
+    end_time: Timestamp,
     formatter: format_cwl_log_event::LogFormatter,
     cache: Arc<tokio::sync::Mutex<LruCache<CacheKey, CacheValue>>>,
     cache_policy: CachePolicy,
@@ -1008,7 +1064,7 @@ where
         .collect::<Vec<String>>()
         .join("\n")
         .into();
-    let utc_now = Utc::now();
+    let utc_now = Timestamp::now();
     if should_write_cache(cache_policy, cache_ttl, &cache_key, utc_now) {
         let mut cache = cache.lock().await;
         cache_store(
@@ -1032,20 +1088,20 @@ enum CloudWatchLogsMessage {
     },
     GetLogEvents {
         log_group_name: String,
-        start_time: Option<DateTime<Utc>>,
-        end_time: Option<DateTime<Utc>>,
+        start_time: Option<Timestamp>,
+        end_time: Option<Timestamp>,
         limit: Option<i32>,
         respond_to: oneshot::Sender<Result<Vec<FilteredLogEvent>, CloudWatchLogsError>>,
     },
     GetFirstEventTimeForLogGroup {
         log_group_name: String,
-        respond_to: oneshot::Sender<Result<Option<DateTime<Utc>>, CloudWatchLogsError>>,
+        respond_to: oneshot::Sender<Result<Option<Timestamp>, CloudWatchLogsError>>,
     },
     GetLogsToDisplay {
         log_group_name: Option<String>,
         log_group_filter: Option<String>,
-        start_time: DateTime<Utc>,
-        end_time: DateTime<Utc>,
+        start_time: Timestamp,
+        end_time: Timestamp,
         formatter: format_cwl_log_event::LogFormatter,
         cache_policy: CachePolicy,
         respond_to: oneshot::Sender<Result<Bytes, CloudWatchLogsError>>,
@@ -1062,10 +1118,12 @@ struct CloudWatchLogsActor {
 
 impl CloudWatchLogsActor {
     fn new(cwl: CloudWatchLogsImpl, cache_ttl: std::time::Duration) -> Self {
-        let cache_capacity = Duration::hours(1).num_minutes() as usize;
+        let cache_capacity = SignedDuration::from_hours(1).as_mins() as usize;
         CloudWatchLogsActor {
             cwl: Arc::new(cwl),
-            logs_display_cache: Arc::new(tokio::sync::Mutex::new(LruCache::new(cache_capacity))),
+            logs_display_cache: Arc::new(tokio::sync::Mutex::new(LruCache::new(
+                NonZeroUsize::new(cache_capacity).expect("cache capacity is not zero"),
+            ))),
             cache_ttl,
         }
     }
@@ -1178,8 +1236,8 @@ impl CloudWatchLogsActorHandle {
     pub async fn get_log_events(
         &self,
         log_group_name: String,
-        start_time: Option<DateTime<Utc>>,
-        end_time: Option<DateTime<Utc>>,
+        start_time: Option<Timestamp>,
+        end_time: Option<Timestamp>,
         limit: Option<i32>,
     ) -> Result<Vec<FilteredLogEvent>, CloudWatchLogsError> {
         let (send, recv) = oneshot::channel();
@@ -1198,7 +1256,7 @@ impl CloudWatchLogsActorHandle {
     pub async fn get_first_event_time_for_log_group(
         &self,
         log_group_name: String,
-    ) -> Result<Option<DateTime<Utc>>, CloudWatchLogsError> {
+    ) -> Result<Option<Timestamp>, CloudWatchLogsError> {
         let (send, recv) = oneshot::channel();
         let msg = CloudWatchLogsMessage::GetFirstEventTimeForLogGroup {
             respond_to: send,
@@ -1213,8 +1271,8 @@ impl CloudWatchLogsActorHandle {
         &self,
         log_group_name: Option<String>,
         log_group_filter: Option<String>,
-        start_time: DateTime<Utc>,
-        end_time: DateTime<Utc>,
+        start_time: Timestamp,
+        end_time: Timestamp,
         formatter: format_cwl_log_event::LogFormatter,
         cache_policy: CachePolicy,
     ) -> Result<Bytes, CloudWatchLogsError> {
@@ -1235,16 +1293,122 @@ impl CloudWatchLogsActorHandle {
 
 #[cfg(test)]
 mod tests {
-    use chrono::TimeZone;
-    use chrono::Utc;
+    use jiff::tz::Offset;
 
     use crate::*;
 
-    fn cache_key_ending_at(last_event_time: DateTime<Utc>) -> CacheKey {
+    /// The instant of a UTC calendar date and time of day.
+    fn utc(year: i16, month: i8, day: i8, hour: i8, minute: i8, second: i8) -> Timestamp {
+        Offset::UTC
+            .to_timestamp(jiff::civil::date(year, month, day).at(hour, minute, second, 0))
+            .unwrap()
+    }
+
+    #[test]
+    fn log_group_names_skips_groups_without_a_name() {
+        use aws_sdk_cloudwatchlogs::types::LogGroup;
+        let groups = vec![
+            LogGroup::builder().log_group_name("a").build(),
+            LogGroup::builder().build(),
+            LogGroup::builder().log_group_name("b").build(),
+        ];
+        assert_eq!(log_group_names(&groups), vec!["a".to_string(), "b".to_string()]);
+        assert!(log_group_names(&[]).is_empty());
+    }
+
+    #[test]
+    fn live_tail_timestamp_cases() {
+        let ok = |ms: i64| (Timestamp::from_millisecond(ms).unwrap(), false);
+        assert_eq!(
+            live_tail_timestamp(Some(1_700_000_000_123)),
+            ok(1_700_000_000_123)
+        );
+        assert_eq!(live_tail_timestamp(Some(0)), (Timestamp::UNIX_EPOCH, false));
+        assert_eq!(live_tail_timestamp(None), (Timestamp::UNIX_EPOCH, true));
+        assert_eq!(live_tail_timestamp(Some(i64::MIN)), (Timestamp::UNIX_EPOCH, true));
+        assert_eq!(live_tail_timestamp(Some(i64::MAX)), (Timestamp::UNIX_EPOCH, true));
+        // jiff boundaries in milliseconds.
+        assert_eq!(
+            live_tail_timestamp(Some(253_402_207_200_999)),
+            ok(253_402_207_200_999)
+        );
+        assert_eq!(
+            live_tail_timestamp(Some(253_402_207_201_000)),
+            (Timestamp::UNIX_EPOCH, true)
+        );
+        assert_eq!(
+            live_tail_timestamp(Some(-377_705_023_201_000)),
+            (Timestamp::MIN, false)
+        );
+        assert_eq!(
+            live_tail_timestamp(Some(-377_705_023_201_001)),
+            (Timestamp::UNIX_EPOCH, true)
+        );
+    }
+
+    #[test]
+    fn timestamp_from_millis_out_of_range_is_none() {
+        assert_eq!(timestamp_from_millis(0), Some(Timestamp::UNIX_EPOCH));
+        assert_eq!(timestamp_from_millis(i64::MAX), None);
+        assert_eq!(timestamp_from_millis(i64::MIN), None);
+        // The edges of jiff's range: 9999-12-30T22:00:00.999Z and -9999-01-02T01:59:59Z.
+        assert_eq!(
+            timestamp_from_millis(253_402_207_200_999),
+            Some(utc(9999, 12, 30, 22, 0, 0) + SignedDuration::from_millis(999))
+        );
+        assert_eq!(timestamp_from_millis(253_402_207_201_000), None);
+        assert_eq!(timestamp_from_millis(-377_705_023_201_000), Some(Timestamp::MIN));
+        assert_eq!(timestamp_from_millis(-377_705_023_201_001), None);
+        // A realistic value.
+        assert_eq!(
+            timestamp_from_millis(1_700_000_000_123),
+            Some(utc(2023, 11, 14, 22, 13, 20) + SignedDuration::from_millis(123))
+        );
+    }
+
+    #[test]
+    fn request_bounds_in_millis_round_trip_and_floor() {
+        for millis in [
+            0i64,
+            1,
+            999,
+            1_700_000_000_123,
+            -1,
+            -1000,
+            -1_500,
+            253_402_207_200_999,
+        ] {
+            assert_eq!(timestamp_millis(timestamp_from_millis(millis).unwrap()), millis);
+        }
+        // Sub-millisecond digits are dropped towards the past.
+        assert_eq!(timestamp_millis(Timestamp::new(5, 123_999_999).unwrap()), 5_123);
+        assert_eq!(timestamp_millis(Timestamp::new(0, -1).unwrap()), -1);
+        assert_eq!(
+            timestamp_millis(Timestamp::new(-5, -123_456_789).unwrap()),
+            -5_124
+        );
+        assert_eq!(timestamp_millis(utc(2021, 11, 26, 1, 0, 0)), 1_637_888_400_000);
+        assert_eq!(timestamp_millis(Timestamp::MIN), -377_705_023_201_000);
+    }
+
+    #[test]
+    fn first_event_search_window_is_five_times_365_days_of_24_hours() {
+        assert_eq!(
+            SignedDuration::from_hours(24 * 365 * 5).as_secs(),
+            5 * 365 * 86_400
+        );
+        // Leap days are not counted: from 2024-01-01 it is 2019-01-02, not 2019-01-01.
+        assert_eq!(
+            utc(2024, 1, 1, 0, 0, 0) - SignedDuration::from_hours(24 * 365 * 5),
+            utc(2019, 1, 2, 0, 0, 0)
+        );
+    }
+
+    fn cache_key_ending_at(last_event_time: Timestamp) -> CacheKey {
         CacheKey {
             log_group_name_matcher: LogGroupNameMatcher::new("^g$"),
             time_bounds: TimeBounds {
-                first_event_time: last_event_time - Duration::minutes(1),
+                first_event_time: last_event_time - SignedDuration::from_mins(1),
                 last_event_time,
             },
             formatter: format_cwl_log_event::LogFormatter::new("{message}").unwrap(),
@@ -1253,26 +1417,26 @@ mod tests {
 
     #[test]
     fn is_cacheable_only_when_range_ended_over_five_minutes_ago() {
-        let now = Utc.ymd(2024, 1, 1).and_hms(12, 0, 0);
+        let now = utc(2024, 1, 1, 12, 0, 0);
         assert!(is_cacheable(
-            &cache_key_ending_at(now - Duration::minutes(6)),
+            &cache_key_ending_at(now - SignedDuration::from_mins(6)),
             now
         ));
         assert!(is_cacheable(
-            &cache_key_ending_at(now - Duration::minutes(5) - Duration::nanoseconds(1)),
+            &cache_key_ending_at(now - SignedDuration::from_mins(5) - SignedDuration::from_nanos(1)),
             now
         ));
         // Exactly 5 minutes is not "more than 5 minutes".
         assert!(!is_cacheable(
-            &cache_key_ending_at(now - Duration::minutes(5)),
+            &cache_key_ending_at(now - SignedDuration::from_mins(5)),
             now
         ));
         assert!(!is_cacheable(
-            &cache_key_ending_at(now - Duration::minutes(4)),
+            &cache_key_ending_at(now - SignedDuration::from_mins(4)),
             now
         ));
         assert!(!is_cacheable(
-            &cache_key_ending_at(now + Duration::minutes(1)),
+            &cache_key_ending_at(now + SignedDuration::from_mins(1)),
             now
         ));
     }
@@ -1281,9 +1445,9 @@ mod tests {
 
     #[test]
     fn use_cache_policy_reads_and_writes_old_ranges_only() {
-        let now = Utc.ymd(2024, 1, 1).and_hms(12, 0, 0);
-        let old = cache_key_ending_at(now - Duration::hours(1));
-        let recent = cache_key_ending_at(now - Duration::minutes(5));
+        let now = utc(2024, 1, 1, 12, 0, 0);
+        let old = cache_key_ending_at(now - SignedDuration::from_hours(1));
+        let recent = cache_key_ending_at(now - SignedDuration::from_mins(5));
         assert!(should_read_cache(CachePolicy::UseCache, TTL));
         assert!(should_write_cache(CachePolicy::UseCache, TTL, &old, now));
         assert!(!should_write_cache(CachePolicy::UseCache, TTL, &recent, now));
@@ -1295,8 +1459,8 @@ mod tests {
 
     #[test]
     fn bypass_policy_never_reads_or_writes() {
-        let now = Utc.ymd(2024, 1, 1).and_hms(12, 0, 0);
-        let old = cache_key_ending_at(now - Duration::days(30));
+        let now = utc(2024, 1, 1, 12, 0, 0);
+        let old = cache_key_ending_at(now - SignedDuration::from_hours(24 * 30));
         let recent = cache_key_ending_at(now);
         for ttl in [TTL, std::time::Duration::ZERO] {
             assert!(!should_read_cache(CachePolicy::Bypass, ttl));
@@ -1307,8 +1471,8 @@ mod tests {
 
     #[test]
     fn zero_ttl_never_reads_or_writes() {
-        let now = Utc.ymd(2024, 1, 1).and_hms(12, 0, 0);
-        let old = cache_key_ending_at(now - Duration::days(30));
+        let now = utc(2024, 1, 1, 12, 0, 0);
+        let old = cache_key_ending_at(now - SignedDuration::from_hours(24 * 30));
         let zero = std::time::Duration::ZERO;
         assert!(!should_read_cache(CachePolicy::UseCache, zero));
         assert!(!should_write_cache(CachePolicy::UseCache, zero, &old, now));
@@ -1316,10 +1480,10 @@ mod tests {
 
     const NS: std::time::Duration = std::time::Duration::from_nanos(1);
 
-    fn old_key(n: i64) -> (CacheKey, DateTime<Utc>) {
-        let utc_now = Utc.ymd(2024, 1, 1).and_hms(12, 0, 0);
+    fn old_key(n: i64) -> (CacheKey, Timestamp) {
+        let utc_now = utc(2024, 1, 1, 12, 0, 0);
         (
-            cache_key_ending_at(utc_now - Duration::hours(1) - Duration::minutes(n)),
+            cache_key_ending_at(utc_now - SignedDuration::from_hours(1) - SignedDuration::from_mins(n)),
             utc_now,
         )
     }
@@ -1331,7 +1495,7 @@ mod tests {
     fn store(
         cache: &mut LruCache<CacheKey, CacheValue>,
         key: &CacheKey,
-        utc_now: DateTime<Utc>,
+        utc_now: Timestamp,
         d: &'static str,
         at: std::time::Instant,
     ) -> bool {
@@ -1357,7 +1521,7 @@ mod tests {
     #[test]
     fn cache_lookup_misses_on_empty_cache() {
         let (key, _) = old_key(0);
-        let mut cache = LruCache::new(4);
+        let mut cache = LruCache::new(NonZeroUsize::new(4).unwrap());
         assert_eq!(
             lookup(&mut cache, &key, std::time::Instant::now()),
             CacheLookup::Miss
@@ -1369,7 +1533,7 @@ mod tests {
     fn cache_lookup_hits_while_younger_than_ttl_and_does_not_extend_it() {
         let (key, utc_now) = old_key(0);
         let base = std::time::Instant::now();
-        let mut cache = LruCache::new(4);
+        let mut cache = LruCache::new(NonZeroUsize::new(4).unwrap());
         assert!(store(&mut cache, &key, utc_now, "a", base));
         assert_eq!(lookup(&mut cache, &key, base), CacheLookup::Hit(data("a")));
         assert_eq!(
@@ -1389,7 +1553,7 @@ mod tests {
     fn cache_lookup_expires_at_exactly_ttl_and_removes_the_entry() {
         let (key, utc_now) = old_key(0);
         let base = std::time::Instant::now();
-        let mut cache = LruCache::new(4);
+        let mut cache = LruCache::new(NonZeroUsize::new(4).unwrap());
         assert!(store(&mut cache, &key, utc_now, "a", base));
         assert_eq!(lookup(&mut cache, &key, base + TTL), CacheLookup::Expired);
         assert_eq!(cache.len(), 0);
@@ -1402,7 +1566,7 @@ mod tests {
     fn reinsert_after_expiry_resets_inserted_at() {
         let (key, utc_now) = old_key(0);
         let base = std::time::Instant::now();
-        let mut cache = LruCache::new(4);
+        let mut cache = LruCache::new(NonZeroUsize::new(4).unwrap());
         assert!(store(&mut cache, &key, utc_now, "old", base));
         let reinsert = base + TTL + std::time::Duration::from_secs(60);
         assert_eq!(lookup(&mut cache, &key, reinsert), CacheLookup::Expired);
@@ -1418,7 +1582,7 @@ mod tests {
     fn storing_over_a_live_entry_replaces_data_and_age() {
         let (key, utc_now) = old_key(0);
         let base = std::time::Instant::now();
-        let mut cache = LruCache::new(4);
+        let mut cache = LruCache::new(NonZeroUsize::new(4).unwrap());
         assert!(store(&mut cache, &key, utc_now, "one", base));
         assert!(store(&mut cache, &key, utc_now, "two", base + TTL / 2));
         assert_eq!(cache.len(), 1);
@@ -1433,7 +1597,7 @@ mod tests {
         let (key, utc_now) = old_key(0);
         let base = std::time::Instant::now();
         let zero = std::time::Duration::ZERO;
-        let mut cache = LruCache::new(4);
+        let mut cache = LruCache::new(NonZeroUsize::new(4).unwrap());
         // Nothing is stored with a zero ttl.
         assert!(!cache_store(
             &mut cache,
@@ -1458,7 +1622,7 @@ mod tests {
     fn bypass_never_reads_or_writes_the_cache() {
         let (key, utc_now) = old_key(0);
         let base = std::time::Instant::now();
-        let mut cache = LruCache::new(4);
+        let mut cache = LruCache::new(NonZeroUsize::new(4).unwrap());
         assert!(!cache_store(
             &mut cache,
             CachePolicy::Bypass,
@@ -1484,15 +1648,15 @@ mod tests {
 
     #[test]
     fn recent_ranges_are_not_stored() {
-        let utc_now = Utc.ymd(2024, 1, 1).and_hms(12, 0, 0);
+        let utc_now = utc(2024, 1, 1, 12, 0, 0);
         let base = std::time::Instant::now();
-        let mut cache = LruCache::new(4);
+        let mut cache = LruCache::new(NonZeroUsize::new(4).unwrap());
         for minutes in [0, 1, 4, 5] {
-            let key = cache_key_ending_at(utc_now - Duration::minutes(minutes));
+            let key = cache_key_ending_at(utc_now - SignedDuration::from_mins(minutes));
             assert!(!store(&mut cache, &key, utc_now, "a", base), "{} min", minutes);
         }
         assert_eq!(cache.len(), 0);
-        let key = cache_key_ending_at(utc_now - Duration::minutes(6));
+        let key = cache_key_ending_at(utc_now - SignedDuration::from_mins(6));
         assert!(store(&mut cache, &key, utc_now, "a", base));
         assert_eq!(cache.len(), 1);
     }
@@ -1500,7 +1664,7 @@ mod tests {
     #[test]
     fn lru_capacity_eviction_works_with_ttl_entries() {
         let base = std::time::Instant::now();
-        let mut cache = LruCache::new(2);
+        let mut cache = LruCache::new(NonZeroUsize::new(2).unwrap());
         let (k1, utc_now) = old_key(1);
         let (k2, _) = old_key(2);
         let (k3, _) = old_key(3);
@@ -1575,23 +1739,25 @@ mod tests {
     type SharedCache = Arc<tokio::sync::Mutex<LruCache<CacheKey, CacheValue>>>;
 
     fn new_cache() -> SharedCache {
-        Arc::new(tokio::sync::Mutex::new(LruCache::new(4)))
+        Arc::new(tokio::sync::Mutex::new(LruCache::new(
+            NonZeroUsize::new(4).unwrap(),
+        )))
     }
 
     fn event(group: &str, millis: i64, message: &str) -> FilteredLogEvent {
         FilteredLogEvent::new(
             group,
             "id",
-            Utc.timestamp_millis(millis),
+            Timestamp::from_millisecond(millis).unwrap(),
             "stream",
             message,
-            Utc.timestamp_millis(millis),
+            Timestamp::from_millisecond(millis).unwrap(),
         )
     }
 
     fn all_groups(
         names: &[&str],
-    ) -> impl FnOnce() -> std::future::Ready<Result<Vec<String>, CloudWatchLogsError>> {
+    ) -> impl FnOnce() -> std::future::Ready<Result<Vec<String>, CloudWatchLogsError>> + use<> {
         let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
         move || std::future::ready(Ok(names))
     }
@@ -1636,9 +1802,10 @@ mod tests {
         events: &[(&str, &[(i64, &str)])],
         calls: Arc<AtomicUsize>,
     ) -> impl Fn(String) -> std::future::Ready<Result<Vec<FilteredLogEvent>, CloudWatchLogsError>>
-           + Clone
-           + Send
-           + 'static {
+    + Clone
+    + Send
+    + 'static
+    + use<> {
         let events: HashMap<String, Vec<(i64, String)>> = events
             .iter()
             .map(|(g, es)| {
@@ -1733,9 +1900,9 @@ mod tests {
         bad: &'static str,
         calls: Arc<AtomicUsize>,
     ) -> impl Fn(String) -> std::future::Ready<Result<Vec<FilteredLogEvent>, CloudWatchLogsError>>
-           + Clone
-           + Send
-           + 'static {
+    + Clone
+    + Send
+    + 'static {
         move |group: String| {
             calls.fetch_add(1, Ordering::SeqCst);
             if group == bad {
@@ -2061,8 +2228,8 @@ mod tests {
         let region = Some("us-west-2");
         let cwl: CloudWatchLogsImpl = tokio_test::block_on(CloudWatchLogsImpl::new(tps, region));
         let log_group_name = "babynames-preprod-log-group-syslog".to_string();
-        let start_time = Some(Utc.ymd(2021, 11, 26).and_hms(1, 0, 0));
-        let end_time = Some(Utc.ymd(2021, 11, 26).and_hms(21, 0, 0));
+        let start_time = Some(utc(2021, 11, 26, 1, 0, 0));
+        let end_time = Some(utc(2021, 11, 26, 21, 0, 0));
         let res =
             tokio_test::block_on(cwl.get_log_events(log_group_name, start_time, end_time, None)).unwrap();
         res.iter().for_each(|l| println!("{:?}", l.message));
@@ -2146,8 +2313,8 @@ mod tests {
 
     #[test]
     fn failure_counting() {
-        use std::time::Duration as D;
         use TailEndKind::*;
+        use std::time::Duration as D;
         // Healthy quiet session (no update, long) is not a failure and resets.
         assert_eq!(
             next_consecutive_failures(4, Clean, false, D::from_secs(3 * 3600)),
