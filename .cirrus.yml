@@ -32,19 +32,22 @@ common_unix_template_after: &COMMON_UNIX_TEMPLATE_AFTER
 task:
   name: Build
 
+  # The compiler is pinned by src/rust-toolchain.toml: rustup prefers that file over `rustup default` for every
+  # cargo call under src/, so this value only chooses what is pre-installed and cached. Keep it equal to
+  # `channel` there. To update the toolchain, change these together: `channel` in src/rust-toolchain.toml,
+  # `ARG VERSION_RUST` in Dockerfile.debian and Dockerfile.amazonlinux2023, and RUST_VERSION below.
   env:
     matrix:
-      - RUST_VERSION: stable
-  allow_failures: $RUST_VERSION == 'nightly'
+      - RUST_VERSION: "1.100.1"
 
   matrix:
     - matrix:
         - name: build_${RUST_VERSION}_debian
           container:
-            image: debian:bullseye
+            image: debian:bookworm
           install_script:
             - apt-get --yes update
-            - DEBIAN_FRONTEND=noninteractive apt-get --yes install build-essential curl libfuse-dev pkg-config rsync ruby ruby-dev squashfs-tools
+            - DEBIAN_FRONTEND=noninteractive apt-get --yes install build-essential curl fuse3 libfuse3-dev pkg-config rsync ruby ruby-dev squashfs-tools
             - apt-get clean
             - gem install fpm
           <<: *COMMON_UNIX_TEMPLATE_BEFORE

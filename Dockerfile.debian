@@ -1,15 +1,24 @@
-ARG DEBIAN_VERSION=bullseye-20211201-slim
+# Debian 12 "bookworm" (oldstable, supported) rather than 13 "trixie": the .deb is linked against the
+# build image's glibc, so building on the older release keeps it installable on both.
+ARG DEBIAN_VERSION=bookworm-20261123-slim
+# The Rust toolchain used for every build. Keep in sync with `channel` in src/rust-toolchain.toml: rustup
+# prefers that file over `rustup default` for anything built inside src/, so if they differed the pin here
+# would silently not apply (and rustup would download the other version during the build).
+ARG VERSION_RUST=1.100.1
 
 # -----------------------------------------------------------------------------
 #   Base Debian image.
 # -----------------------------------------------------------------------------
 FROM public.ecr.aws/debian/debian:$DEBIAN_VERSION as base
 
+# libfuse3-dev provides the `fuse3` pkg-config file that fuser's `libfuse3` feature links against; fuse3 provides
+# fusermount3. Do not install libfuse-dev (libfuse2): the build must only ever see libfuse3.
 RUN apt -y update && \
     apt -y install \
         build-essential \
         curl \
-        libfuse-dev \
+        fuse3 \
+        libfuse3-dev \
         libssh-dev \
         perl \
         pkg-config \
@@ -27,14 +36,16 @@ RUN apt -y update && \
 # -----------------------------------------------------------------------------
 FROM base as rust_dependencies
 
-ENV VERSION_RUST="1.57.0"
+# The minimum supported version is `rust-version` (1.95) in the crates' Cargo.toml.
+ARG VERSION_RUST
+ENV VERSION_RUST=${VERSION_RUST}
 
 ENV PATH="/root/.cargo/bin:${PATH}"
 COPY . /root/cargo-chef
 WORKDIR /root/cargo-chef/src
 RUN curl https://sh.rustup.rs -sSf | bash -s -- -y && \
     rustup install ${VERSION_RUST} && \
-    rustup default stable && \
+    rustup default ${VERSION_RUST} && \
     cargo install cargo-chef && \
     cargo chef prepare --recipe-path recipe.json
 # -----------------------------------------------------------------------------
@@ -44,15 +55,17 @@ RUN curl https://sh.rustup.rs -sSf | bash -s -- -y && \
 # -----------------------------------------------------------------------------
 FROM base
 
+ARG VERSION_RUST
+
 ENV PATH="${PATH}:/usr/local/bin:/root/.cargo/bin"
 
 # Pre-cache Rust dependencies
 COPY --from=rust_dependencies /root/.cargo /root/.cargo
 COPY --from=rust_dependencies /root/cargo-chef/src/recipe.json /root/recipe.json
 RUN echo ". $HOME/.cargo/env" >> $HOME/.bashrc && \
-    rustup default stable && \
+    rustup default ${VERSION_RUST} && \
     . /root/.cargo/env && \ 
-    rustup default stable && \
+    rustup default ${VERSION_RUST} && \
     cargo chef cook --release --recipe-path /root/recipe.json && \
     rm -f /root/recipe.json
 

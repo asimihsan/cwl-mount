@@ -1,31 +1,40 @@
-ARG AMAZON_LINUX_VERSION=2.0.20211201.0
+# Amazon Linux 2023 (the successor of the end-of-life Amazon Linux 2). Uses dnf, glibc 2.34 and libfuse3 only.
+ARG AMAZON_LINUX_VERSION=2023.12.20261211.0
+# The Rust toolchain used for every build. Keep in sync with `channel` in src/rust-toolchain.toml: rustup
+# prefers that file over `rustup default` for anything built inside src/, so if they differed the pin here
+# would silently not apply (and rustup would download the other version during the build).
+ARG VERSION_RUST=1.100.1
 
 # -----------------------------------------------------------------------------
-#   Base Amazon Linux 2 image.
+#   Base Amazon Linux 2023 image.
 # -----------------------------------------------------------------------------
 # https://gallery.ecr.aws/amazonlinux/amazonlinux
 FROM public.ecr.aws/amazonlinux/amazonlinux:$AMAZON_LINUX_VERSION as base
-#FROM amazonlinux:$AMAZON_LINUX_VERSION as base
 
-RUN amazon-linux-extras install -y epel && \
-    yum -y update && \
-    yum -y groupinstall "Development Tools" && \
-    yum -y install \
-        fuse-devel \
-        fuse-libs \
-        openssl-devel \
+# fuse3-devel provides the `fuse3` pkg-config file that fuser's `libfuse3` feature links against; fuse3 provides
+# fusermount3. Do not install fuse-devel (libfuse2): the build must only ever see libfuse3.
+RUN dnf -y update && \
+    dnf -y install \
+        fuse3 \
+        fuse3-devel \
+        gcc \
+        gcc-c++ \
+        git \
+        make \
         perl \
-        perl-core \
-        pkgconfig \
+        pkgconf-pkg-config \
         rpm-build \
-        ruby \
-        ruby-devel \
+        ruby3.2 \
+        ruby3.2-devel \
+        rubygems \
+        rsync \
         squashfs-tools \
+        tar \
         tmux \
-        vim \
+        vim-minimal \
         wget \
         which && \
-    amazon-linux-extras install -y ruby2.6
+    dnf clean all
 # -----------------------------------------------------------------------------
 
 # -----------------------------------------------------------------------------
@@ -33,14 +42,16 @@ RUN amazon-linux-extras install -y epel && \
 # -----------------------------------------------------------------------------
 FROM base as rust_dependencies
 
-ENV VERSION_RUST="1.57.0"
+# The minimum supported version is `rust-version` (1.95) in the crates' Cargo.toml.
+ARG VERSION_RUST
+ENV VERSION_RUST=${VERSION_RUST}
 
 ENV PATH="/root/.cargo/bin:${PATH}"
 COPY . /root/cargo-chef
 WORKDIR /root/cargo-chef/src
 RUN curl https://sh.rustup.rs -sSf | bash -s -- -y && \
     rustup install ${VERSION_RUST} && \
-    rustup default stable && \
+    rustup default ${VERSION_RUST} && \
     cargo install cargo-chef && \
     cargo chef prepare --recipe-path recipe.json
 # -----------------------------------------------------------------------------
@@ -50,15 +61,17 @@ RUN curl https://sh.rustup.rs -sSf | bash -s -- -y && \
 # -----------------------------------------------------------------------------
 FROM base
 
+ARG VERSION_RUST
+
 ENV PATH="${PATH}:/usr/local/bin:/root/.cargo/bin"
 
 # Pre-cache Rust dependencies
 COPY --from=rust_dependencies /root/.cargo /root/.cargo
 COPY --from=rust_dependencies /root/cargo-chef/src/recipe.json /root/recipe.json
 RUN echo "source $HOME/.cargo/env" >> $HOME/.bashrc && \
-    rustup default stable && \
+    rustup default ${VERSION_RUST} && \
     source /root/.cargo/env && \ 
-    rustup default stable && \
+    rustup default ${VERSION_RUST} && \
     cargo chef cook --release --recipe-path /root/recipe.json && \
     rm -f /root/recipe.json
 
