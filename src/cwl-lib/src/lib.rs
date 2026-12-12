@@ -64,6 +64,9 @@ pub enum CloudWatchLogsError {
     #[error("No CloudWatch Logs log groups match filter: {0}")]
     NoCloudWatchLogGroupsMatchFilter(String),
 
+    #[error("the CloudWatch Logs actor is not available (its task ended or dropped the request)")]
+    ActorUnavailable,
+
     #[error("unknown cloudwatch logs error")]
     Unknown,
 }
@@ -695,8 +698,28 @@ impl CloudWatchLogsImpl {
     }
 }
 
-fn is_cacheable(cache_key: &CacheKey) -> bool {
-    Utc::now() - cache_key.time_bounds.last_event_time > Duration::minutes(5)
+/// Whether a read of the logs display cache is used or skipped.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum CachePolicy {
+    /// Normal behavior: serve from the cache when present and store cacheable results.
+    UseCache,
+    /// Neither read from nor write to the cache; always fetch fresh data from CloudWatch Logs.
+    Bypass,
+}
+
+/// Only ranges that ended more than this many minutes ago are cached, so recently ingested events are not missed.
+const CACHEABLE_AFTER_MINUTES: i64 = 5;
+
+fn is_cacheable(cache_key: &CacheKey, now: DateTime<Utc>) -> bool {
+    now - cache_key.time_bounds.last_event_time > Duration::minutes(CACHEABLE_AFTER_MINUTES)
+}
+
+fn should_read_cache(policy: CachePolicy) -> bool {
+    policy == CachePolicy::UseCache
+}
+
+fn should_write_cache(policy: CachePolicy, cache_key: &CacheKey, now: DateTime<Utc>) -> bool {
+    policy == CachePolicy::UseCache && is_cacheable(cache_key, now)
 }
 
 #[instrument(level = "debug", skip(cwl, cache))]
@@ -707,6 +730,7 @@ async fn get_logs_to_display(
     formatter: format_cwl_log_event::LogFormatter,
     cwl: Arc<CloudWatchLogsImpl>,
     cache: Arc<tokio::sync::Mutex<LruCache<CacheKey, CacheValue>>>,
+    cache_policy: CachePolicy,
 ) -> Result<Bytes, CloudWatchLogsError> {
     let cache_key = CacheKey {
         log_group_name_matcher: log_group_name_matcher.clone(),
@@ -718,7 +742,7 @@ async fn get_logs_to_display(
     };
     debug!("get_logs_to_display. cache_key: {:?}", cache_key);
     let cache = Arc::clone(&cache);
-    {
+    if should_read_cache(cache_policy) {
         let mut cache = cache.lock().await;
         if let Some(value) = cache.get(&cache_key) {
             return Ok(value.data_to_display.clone());
@@ -761,7 +785,7 @@ async fn get_logs_to_display(
         .collect::<Vec<String>>()
         .join("\n")
         .into();
-    if is_cacheable(&cache_key) {
+    if should_write_cache(cache_policy, &cache_key, Utc::now()) {
         let mut cache = cache.lock().await;
         cache.put(
             cache_key,
@@ -796,6 +820,7 @@ enum CloudWatchLogsMessage {
         start_time: DateTime<Utc>,
         end_time: DateTime<Utc>,
         formatter: format_cwl_log_event::LogFormatter,
+        cache_policy: CachePolicy,
         respond_to: oneshot::Sender<Result<Bytes, CloudWatchLogsError>>,
     },
 }
@@ -849,6 +874,7 @@ impl CloudWatchLogsActor {
                 end_time,
                 respond_to,
                 formatter,
+                cache_policy,
             } => {
                 let pattern: String;
                 if let Some(log_group_name) = log_group_name {
@@ -864,7 +890,9 @@ impl CloudWatchLogsActor {
                 let matcher = LogGroupNameMatcher::new(&pattern);
                 let cwl = Arc::clone(&self.cwl);
                 let cache = Arc::clone(&self.logs_display_cache);
-                let result = get_logs_to_display(matcher, start_time, end_time, formatter, cwl, cache).await;
+                let result =
+                    get_logs_to_display(matcher, start_time, end_time, formatter, cwl, cache, cache_policy)
+                        .await;
                 let _ = respond_to.send(result);
             }
         }
@@ -903,7 +931,7 @@ impl CloudWatchLogsActorHandle {
         let (send, recv) = oneshot::channel();
         let msg = CloudWatchLogsMessage::GetLogGroupNames { respond_to: send };
         let _ = self.sender.send(msg).await;
-        recv.await.expect("Actor task has been killed")
+        recv.await.unwrap_or(Err(CloudWatchLogsError::ActorUnavailable))
     }
 
     #[instrument(level = "debug")]
@@ -923,7 +951,7 @@ impl CloudWatchLogsActorHandle {
             limit,
         };
         let _ = self.sender.send(msg).await;
-        recv.await.expect("Actor task has been killed")
+        recv.await.unwrap_or(Err(CloudWatchLogsError::ActorUnavailable))
     }
 
     #[instrument(level = "debug")]
@@ -937,7 +965,7 @@ impl CloudWatchLogsActorHandle {
             log_group_name,
         };
         let _ = self.sender.send(msg).await;
-        recv.await.expect("Actor task has been killed")
+        recv.await.unwrap_or(Err(CloudWatchLogsError::ActorUnavailable))
     }
 
     #[instrument(level = "debug")]
@@ -948,6 +976,7 @@ impl CloudWatchLogsActorHandle {
         start_time: DateTime<Utc>,
         end_time: DateTime<Utc>,
         formatter: format_cwl_log_event::LogFormatter,
+        cache_policy: CachePolicy,
     ) -> Result<Bytes, CloudWatchLogsError> {
         let (send, recv) = oneshot::channel();
         let msg = CloudWatchLogsMessage::GetLogsToDisplay {
@@ -957,9 +986,10 @@ impl CloudWatchLogsActorHandle {
             start_time,
             end_time,
             formatter,
+            cache_policy,
         };
         let _ = self.sender.send(msg).await;
-        recv.await.expect("Actor task has been killed")
+        recv.await.unwrap_or(Err(CloudWatchLogsError::ActorUnavailable))
     }
 }
 
@@ -969,6 +999,63 @@ mod tests {
     use chrono::Utc;
 
     use crate::*;
+
+    fn cache_key_ending_at(last_event_time: DateTime<Utc>) -> CacheKey {
+        CacheKey {
+            log_group_name_matcher: LogGroupNameMatcher::new("^g$"),
+            time_bounds: TimeBounds {
+                first_event_time: last_event_time - Duration::minutes(1),
+                last_event_time,
+            },
+            formatter: format_cwl_log_event::LogFormatter::new("{message}").unwrap(),
+        }
+    }
+
+    #[test]
+    fn is_cacheable_only_when_range_ended_over_five_minutes_ago() {
+        let now = Utc.ymd(2024, 1, 1).and_hms(12, 0, 0);
+        assert!(is_cacheable(
+            &cache_key_ending_at(now - Duration::minutes(6)),
+            now
+        ));
+        assert!(is_cacheable(
+            &cache_key_ending_at(now - Duration::minutes(5) - Duration::nanoseconds(1)),
+            now
+        ));
+        // Exactly 5 minutes is not "more than 5 minutes".
+        assert!(!is_cacheable(
+            &cache_key_ending_at(now - Duration::minutes(5)),
+            now
+        ));
+        assert!(!is_cacheable(
+            &cache_key_ending_at(now - Duration::minutes(4)),
+            now
+        ));
+        assert!(!is_cacheable(
+            &cache_key_ending_at(now + Duration::minutes(1)),
+            now
+        ));
+    }
+
+    #[test]
+    fn use_cache_policy_reads_and_writes_old_ranges_only() {
+        let now = Utc.ymd(2024, 1, 1).and_hms(12, 0, 0);
+        let old = cache_key_ending_at(now - Duration::hours(1));
+        let recent = cache_key_ending_at(now - Duration::minutes(5));
+        assert!(should_read_cache(CachePolicy::UseCache));
+        assert!(should_write_cache(CachePolicy::UseCache, &old, now));
+        assert!(!should_write_cache(CachePolicy::UseCache, &recent, now));
+    }
+
+    #[test]
+    fn bypass_policy_never_reads_or_writes() {
+        let now = Utc.ymd(2024, 1, 1).and_hms(12, 0, 0);
+        let old = cache_key_ending_at(now - Duration::days(30));
+        let recent = cache_key_ending_at(now);
+        assert!(!should_read_cache(CachePolicy::Bypass));
+        assert!(!should_write_cache(CachePolicy::Bypass, &old, now));
+        assert!(!should_write_cache(CachePolicy::Bypass, &recent, now));
+    }
 
     #[test]
     fn debug_output_does_not_expose_credentials() {

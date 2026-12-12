@@ -13,6 +13,7 @@ use chrono::Duration;
 use clap::ArgGroup;
 use clap::SubCommand;
 use clap::{crate_version, App, Arg};
+use cwl_lib::CachePolicy;
 use cwl_lib::CloudWatchLogsActorHandle;
 use cwl_lib::CloudWatchLogsError;
 use cwl_lib::CloudWatchLogsImpl;
@@ -27,12 +28,8 @@ use fuser::{
     FileAttr, FileType, Filesystem, MountOption, ReplyAttr, ReplyData, ReplyDirectory, ReplyEntry, Request,
 };
 use libc::ENOENT;
-use std::cmp::min;
 use std::collections::HashMap;
-use std::collections::VecDeque;
 use std::ffi::OsStr;
-use std::io::Cursor;
-use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -50,6 +47,10 @@ const EMPTY_BUFFER: [u8; 0] = [];
 /// File handles for live tail sessions start here so they never collide with the fixed handle (10) that
 /// time range files use.
 const FIRST_TAIL_FH: u64 = 1000;
+
+/// File handles for opens of time range files start here so they never collide with tail handles (which
+/// start at `FIRST_TAIL_FH` and count up) or the legacy fixed handle (10).
+const FIRST_FILE_FH: u64 = 1 << 32;
 
 /// Maximum number of events moved from the channel to the line buffer per wakeup of a reader.
 const MAX_EVENTS_PER_WAKEUP: usize = 1024;
@@ -215,7 +216,8 @@ impl Drop for SlotPermit {
 }
 
 /// Build the attributes for a file in the file tree.
-fn file_attr(file: &fuse::File, uid: u32, gid: u32) -> FileAttr {
+/// `ino` is the inode exposed to FUSE, which differs from `file.inode` for files under `nocache`.
+fn file_attr(file: &fuse::File, ino: u64, uid: u32, gid: u32) -> FileAttr {
     let (size, blocks, kind, perm, nlink, mtime) = match file.file_type {
         fuse::FileType::Directory => (0, 0, FileType::Directory, 0o777, 2, UNIX_EPOCH),
         fuse::FileType::File(_) => (i32::MAX as u64, 1, FileType::RegularFile, 0o777, 1, UNIX_EPOCH),
@@ -223,7 +225,7 @@ fn file_attr(file: &fuse::File, uid: u32, gid: u32) -> FileAttr {
         fuse::FileType::Tail => (0, 0, FileType::RegularFile, 0o444, 1, SystemTime::now()),
     };
     FileAttr {
-        ino: file.inode,
+        ino,
         size,
         blocks,
         atime: UNIX_EPOCH, // 1970-01-01 00:00:00
@@ -238,6 +240,94 @@ fn file_attr(file: &fuse::File, uid: u32, gid: u32) -> FileAttr {
         rdev: 0,
         flags: 0,
         blksize: 512,
+    }
+}
+
+/// Files reached through the `nocache` directory bypass the logs display cache.
+fn cache_policy_for(nocache: bool) -> CachePolicy {
+    if nocache {
+        CachePolicy::Bypass
+    } else {
+        CachePolicy::UseCache
+    }
+}
+
+/// The entries of a directory listing: `.`, `..`, then the children in tree order. Both `.` and `..` carry
+/// the inode of the parent in the view (`.` has always done so).
+fn readdir_entries(
+    file_tree: &fuse::FileTree,
+    directory: &fuse::FileWithFileKey,
+) -> Vec<(u64, FileType, String)> {
+    let parent_inode = file_tree.get_parent_in_view(directory).inode();
+    let mut entries = vec![
+        (parent_inode, FileType::Directory, ".".to_string()),
+        (parent_inode, FileType::Directory, "..".to_string()),
+    ];
+    entries.extend(file_tree.list_children(directory).into_iter().map(|file| {
+        (
+            file.inode(),
+            fuse_kind(&file.file.file_type),
+            file.file.name.clone(),
+        )
+    }));
+    entries
+}
+
+/// The bytes of `data` that a read of `size` bytes at `offset` returns. Empty at or past the end, or for a
+/// negative offset.
+fn slice_for_read(data: &[u8], offset: i64, size: u32) -> &[u8] {
+    let start = match usize::try_from(offset) {
+        Ok(start) if start < data.len() => start,
+        _ => return &EMPTY_BUFFER,
+    };
+    let end = start.saturating_add(size as usize).min(data.len());
+    &data[start..end]
+}
+
+/// The fetched result of each open handle of a time range file. A handle's slot is filled by the first
+/// read and then serves every later read of the handle, so one open costs one fetch and shows one
+/// consistent snapshot. Slots are never shared between handles.
+struct HandleResults<T> {
+    slots: std::sync::Mutex<HashMap<u64, Arc<tokio::sync::OnceCell<T>>>>,
+}
+
+impl<T: Clone> HandleResults<T> {
+    fn new() -> Self {
+        Self {
+            slots: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Arc<tokio::sync::OnceCell<T>>>> {
+        self.slots.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Register an empty slot for a newly opened handle.
+    fn register(&self, fh: u64) {
+        self.lock().insert(fh, Arc::new(tokio::sync::OnceCell::new()));
+    }
+
+    /// Drop the slot of a released handle. True if there was one.
+    fn release(&self, fh: u64) -> bool {
+        self.lock().remove(&fh).is_some()
+    }
+
+    fn clear(&self) {
+        self.lock().clear();
+    }
+
+    /// The result for `fh`, calling `fetch` if no read of this handle has succeeded yet. Concurrent reads
+    /// of one handle share one fetch only on success: the others wait for it and get the same result. If
+    /// the fetch fails, nothing is stored and the cell stays empty; the error goes only to the reader that
+    /// ran the fetch, and the next waiter runs its own fetch (serial retries, not a shared error). `None`
+    /// if `fh` is not registered.
+    async fn get_or_fetch<E, F, Fut>(&self, fh: u64, fetch: F) -> Option<Result<T, E>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<T, E>>,
+    {
+        let slot = self.lock().get(&fh).map(Arc::clone)?;
+        Some(slot.get_or_try_init(fetch).await.map(|v| v.clone()))
     }
 }
 
@@ -447,6 +537,8 @@ struct HelloFS {
     tail_filter_pattern: Option<String>,
     tail_sessions: TailSessions,
     next_tail_fh: Arc<AtomicU64>,
+    next_file_fh: AtomicU64,
+    file_results: Arc<HandleResults<bytes::Bytes>>,
     tail_slots: Arc<std::sync::Mutex<TailSlots>>,
 
     // Must use direct I/O for open files because we do not know how large files are before we do a network call,
@@ -482,6 +574,8 @@ impl HelloFS {
             tail_filter_pattern: tail_filter_pattern.map(|s| s.to_string()),
             tail_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
             next_tail_fh: Arc::new(AtomicU64::new(FIRST_TAIL_FH)),
+            next_file_fh: AtomicU64::new(FIRST_FILE_FH),
+            file_results: Arc::new(HandleResults::new()),
             tail_slots: Arc::new(std::sync::Mutex::new(TailSlots::new(max_tail_sessions))),
             direct_io,
             log_group_name: log_group_name.map(|s| s.to_string()),
@@ -600,7 +694,11 @@ impl Filesystem for HelloFS {
             return;
         }
         let child = child.unwrap();
-        reply.entry(&TTL, &file_attr(child.file, req.uid(), req.gid()), 0);
+        reply.entry(
+            &TTL,
+            &file_attr(child.file, child.inode(), req.uid(), req.gid()),
+            0,
+        );
     }
 
     fn getattr(&mut self, req: &Request, ino: u64, reply: ReplyAttr) {
@@ -617,7 +715,7 @@ impl Filesystem for HelloFS {
                 debug!("file: {:?}", file.file);
             }
         }
-        reply.attr(&TTL, &file_attr(file.file, req.uid(), req.gid()))
+        reply.attr(&TTL, &file_attr(file.file, file.inode(), req.uid(), req.gid()))
     }
 
     fn read(
@@ -698,34 +796,58 @@ impl Filesystem for HelloFS {
                 let log_group_name = self.log_group_name.clone();
                 let log_group_filter = self.log_group_filter.clone();
                 let cwl_actor_handle = Arc::clone(&self.cwl_actor_handle);
-                let (tx, rx) = crossbeam::channel::bounded(1);
-                let handle = Arc::clone(&self.handle);
                 let formatter = self.formatter.clone();
-                handle.spawn(async move {
-                    let res = cwl_actor_handle
-                        .get_logs_to_display(
-                            log_group_name,
-                            log_group_filter,
-                            time_bounds.start_time,
-                            time_bounds.end_time,
-                            formatter,
-                        )
-                        .await;
-                    let _ = tx.send(res);
+                let cache_policy = cache_policy_for(file.nocache);
+                let results = Arc::clone(&self.file_results);
+                // Never block the single FUSE thread on a network call: reply from a task.
+                self.handle.spawn(async move {
+                    let fetch = move || {
+                        let cwl_actor_handle = Arc::clone(&cwl_actor_handle);
+                        let log_group_name = log_group_name.clone();
+                        let log_group_filter = log_group_filter.clone();
+                        let formatter = formatter.clone();
+                        async move {
+                            cwl_actor_handle
+                                .get_logs_to_display(
+                                    log_group_name,
+                                    log_group_filter,
+                                    time_bounds.start_time,
+                                    time_bounds.end_time,
+                                    formatter,
+                                    cache_policy,
+                                )
+                                .await
+                        }
+                    };
+                    // Run in its own task so a panic is reported as EIO instead of dropping the reply.
+                    let task = tokio::spawn(async move {
+                        match results.get_or_fetch(fh, &fetch).await {
+                            Some(res) => res,
+                            // Unknown handle (legacy fh 10, or after destroy): fetch for this read only.
+                            None => {
+                                warn!(
+                                    "read of ino {} with unknown fh {}: not registered, so this read does its own fetch (one fetch per read)",
+                                    ino, fh
+                                );
+                                fetch().await
+                            }
+                        }
+                    });
+                    match task.await {
+                        Ok(Ok(data)) => {
+                            debug!("logs to display: {} bytes", data.len());
+                            reply.data(slice_for_read(&data, offset, size));
+                        }
+                        Ok(Err(err)) => {
+                            error!("failed to get logs to display: {}", cwl_lib::error_chain(&err));
+                            reply.error(libc::EIO);
+                        }
+                        Err(join_err) => {
+                            error!("logs read task failed: {}", join_err);
+                            reply.error(libc::EIO);
+                        }
+                    }
                 });
-                let res = rx.recv().unwrap().unwrap();
-                let file_size = res.len();
-                debug!("logs to display: {:?}", res);
-                let read_size = min(size, file_size.saturating_sub(offset as usize) as u32);
-                if read_size == 0 {
-                    reply.data(&EMPTY_BUFFER);
-                    return;
-                }
-                let mut buffer = vec![0; read_size as usize];
-                let res_as_slice = res.as_ref();
-                let mut reader = Cursor::new(&res_as_slice[offset as usize..]);
-                reader.read_exact(&mut buffer).unwrap();
-                reply.data(&buffer);
             }
         }
     }
@@ -761,7 +883,8 @@ impl Filesystem for HelloFS {
                 fuse::FileType::Directory => {}
                 fuse::FileType::File(_) => {
                     let open_flags = if self.direct_io { FOPEN_DIRECT_IO } else { 0 };
-                    let fh = 10;
+                    let fh = self.next_file_fh.fetch_add(1, Ordering::SeqCst);
+                    self.file_results.register(fh);
                     reply.opened(fh, open_flags);
                     return;
                 }
@@ -793,10 +916,12 @@ impl Filesystem for HelloFS {
             debug!("releasing tail session {}", fh);
             drop(session); // aborts the tail task and the reaper timer
         }
+        self.file_results.release(fh);
         reply.ok();
     }
 
     fn destroy(&mut self) {
+        self.file_results.clear();
         // Dropping each session aborts its tail task and reaper timer.
         lock_sessions(&self.tail_sessions).clear();
     }
@@ -809,30 +934,7 @@ impl Filesystem for HelloFS {
             return;
         }
         let directory = directory.unwrap();
-        let children = self.file_tree.list_directory(directory.file_key);
-        let mut entries: VecDeque<(u64, FileType, String)> = children
-            .into_iter()
-            .map(|file| {
-                (
-                    file.file.inode,
-                    fuse_kind(&file.file.file_type),
-                    file.file.name.clone(),
-                )
-            })
-            .collect();
-        let parent_inode = self.file_tree.get_parent_for_ls(directory.file_key).file.inode;
-        entries.push_front((parent_inode, FileType::Directory, "..".to_string()));
-        entries.push_front((parent_inode, FileType::Directory, ".".to_string()));
-
-        // if ino != 1 {
-        //     reply.error(ENOENT);
-        //     return;
-        // }
-        // let entries = vec![
-        //     (1, FileType::Directory, "."),
-        //     (1, FileType::Directory, ".."),
-        //     (2, FileType::RegularFile, "hello.txt"),
-        // ];
+        let entries = readdir_entries(&self.file_tree, &directory);
 
         for (i, entry) in entries.into_iter().enumerate().skip(offset as usize) {
             // i + 1 means the index of the next entry
@@ -1198,10 +1300,44 @@ mod tests {
     #[test]
     fn tail_file_attr_is_read_only_empty_regular_file() {
         let file = fuse::File::new(5, "tail", fuse::FileType::Tail, None);
-        let attr = file_attr(&file, 1, 2);
+        let attr = file_attr(&file, 5, 1, 2);
         assert_eq!(
             (attr.kind, attr.perm, attr.size),
             (FileType::RegularFile, 0o444, 0)
+        );
+    }
+
+    fn minute_file(tree: &fuse::FileTree, path: &[&str]) -> (u64, bool, fuse::File) {
+        let mut current = tree.get_file_by_inode(1).unwrap();
+        for name in path {
+            current = tree.get_child_for_inode(current.inode(), *name).unwrap();
+        }
+        (current.inode(), current.nocache, current.file.clone())
+    }
+
+    #[test]
+    fn nocache_files_bypass_cache_and_have_same_attrs() {
+        use chrono::TimeZone;
+        let start = Utc.ymd(2020, 1, 1).and_hms(0, 0, 0);
+        let tree = create_file_tree_for_time_range(start, start + Duration::days(1));
+        let (n_ino, n_flag, n_file) = minute_file(&tree, &["2020", "01", "01", "10-30"]);
+        let (c_ino, c_flag, c_file) = minute_file(&tree, &["nocache", "2020", "01", "01", "10-30"]);
+        assert_eq!(cache_policy_for(n_flag), CachePolicy::UseCache);
+        assert_eq!(cache_policy_for(c_flag), CachePolicy::Bypass);
+        // getattr by inode resolves to the same policy as lookup did.
+        assert_eq!(
+            cache_policy_for(tree.get_file_by_inode(c_ino).unwrap().nocache),
+            CachePolicy::Bypass
+        );
+        assert_eq!(
+            cache_policy_for(tree.get_file_by_inode(n_ino).unwrap().nocache),
+            CachePolicy::UseCache
+        );
+        let (a, b) = (file_attr(&n_file, n_ino, 1, 2), file_attr(&c_file, c_ino, 1, 2));
+        assert_ne!(a.ino, b.ino);
+        assert_eq!(
+            (a.size, a.blocks, a.kind, a.perm, a.nlink),
+            (b.size, b.blocks, b.kind, b.perm, b.nlink)
         );
     }
 
@@ -1334,5 +1470,207 @@ mod tests {
             b"one\ntwo\n"
         );
         assert_eq!(read_tail(state, formatter, 100).await, Ok(vec![]));
+    }
+
+    fn two_year_tree() -> fuse::FileTree {
+        use chrono::TimeZone;
+        create_file_tree_for_time_range(
+            Utc.ymd(2019, 12, 31).and_hms(23, 0, 0),
+            Utc.ymd(2020, 1, 1).and_hms(1, 0, 0),
+        )
+    }
+
+    fn entry_names(entries: &[(u64, FileType, String)]) -> Vec<&str> {
+        entries.iter().map(|e| e.2.as_str()).collect()
+    }
+
+    #[test]
+    fn readdir_root_lists_dots_years_nocache_tail() {
+        let tree = two_year_tree();
+        let root = tree.get_file_by_inode(1).unwrap();
+        let entries = readdir_entries(&tree, &root);
+        assert_eq!(
+            entry_names(&entries),
+            vec![".", "..", "2019", "2020", "nocache", "tail"]
+        );
+        // The root is its own parent.
+        assert_eq!((entries[0].0, entries[0].1), (1, FileType::Directory));
+        assert_eq!((entries[1].0, entries[1].1), (1, FileType::Directory));
+        assert_eq!(entries[2].1, FileType::Directory);
+        assert_eq!(entries[4].1, FileType::Directory);
+        assert_eq!(entries[5].1, FileType::RegularFile);
+        // Entries carry the inodes FUSE lookups use, with no nocache bit in the normal view.
+        for e in &entries[2..] {
+            assert_eq!(e.0 & fuse::NOCACHE_INODE_BIT, 0, "{}", e.2);
+            assert_eq!(tree.get_child_for_inode(1, e.2.clone()).unwrap().inode(), e.0);
+        }
+        // Stable across calls.
+        assert_eq!(entries, readdir_entries(&tree, &root));
+    }
+
+    #[test]
+    fn readdir_nocache_dir_lists_only_flagged_years() {
+        let tree = two_year_tree();
+        let nocache = tree.get_child_for_inode(1, "nocache").unwrap();
+        let entries = readdir_entries(&tree, &nocache);
+        assert_eq!(entry_names(&entries), vec![".", "..", "2019", "2020"]);
+        // As implemented, `.` carries the parent's inode (the root, 1), like every other directory.
+        assert_eq!(entries[0].0, 1);
+        assert_eq!(entries[1].0, 1);
+        for e in &entries[2..] {
+            assert_eq!(e.1, FileType::Directory);
+            assert_ne!(e.0 & fuse::NOCACHE_INODE_BIT, 0, "{}", e.2);
+            assert_eq!(
+                tree.get_child_for_inode(nocache.inode(), e.2.clone())
+                    .unwrap()
+                    .inode(),
+                e.0
+            );
+        }
+    }
+
+    #[test]
+    fn readdir_nocache_year_parent_is_nocache_dir() {
+        let tree = two_year_tree();
+        let nocache = tree.get_child_for_inode(1, "nocache").unwrap();
+        let year = tree.get_child_for_inode(nocache.inode(), "2020").unwrap();
+        let entries = readdir_entries(&tree, &year);
+        assert_eq!(entries[1].2, "..");
+        assert_eq!(entries[1].0, nocache.inode());
+        assert_eq!(entries[0].0, nocache.inode());
+        assert_eq!(entry_names(&entries)[2], "01");
+        assert!(entries[2..].iter().all(|e| e.0 & fuse::NOCACHE_INODE_BIT != 0));
+        // In the normal view the parent of a year is the root.
+        let normal_year = tree.get_child_for_inode(1, "2020").unwrap();
+        assert_eq!(readdir_entries(&tree, &normal_year)[1].0, 1);
+    }
+
+    #[test]
+    fn readdir_offset_skips_returned_entries() {
+        let tree = two_year_tree();
+        let root = tree.get_file_by_inode(1).unwrap();
+        let all = readdir_entries(&tree, &root);
+        // The kernel resumes with the offset (i + 1) of the last entry it received.
+        for offset in 0..=all.len() + 1 {
+            let rest: Vec<_> = all
+                .iter()
+                .enumerate()
+                .skip(offset)
+                .map(|(_, e)| e.clone())
+                .collect();
+            assert_eq!(rest, all[offset.min(all.len())..].to_vec());
+        }
+        let after_nocache: Vec<_> = all.iter().skip(5).map(|e| e.2.as_str()).collect();
+        assert_eq!(after_nocache, vec!["tail"]);
+        assert!(all.iter().skip(all.len()).next().is_none());
+    }
+
+    #[test]
+    fn slice_for_read_bounds() {
+        let data = b"hello world";
+        assert_eq!(slice_for_read(data, 0, 5), b"hello");
+        assert_eq!(slice_for_read(data, 6, 100), b"world");
+        assert_eq!(slice_for_read(data, 11, 10), b"");
+        assert_eq!(slice_for_read(data, 500, 10), b"");
+        assert_eq!(slice_for_read(data, -1, 10), b"");
+        assert_eq!(slice_for_read(data, 3, 0), b"");
+        assert_eq!(slice_for_read(data, i64::MAX, u32::MAX), b"");
+        assert_eq!(slice_for_read(b"", 0, 10), b"");
+    }
+
+    fn counting_fetch(
+        calls: &Arc<std::sync::atomic::AtomicUsize>,
+        value: &'static str,
+    ) -> impl std::future::Future<Output = Result<bytes::Bytes, String>> {
+        let calls = Arc::clone(calls);
+        async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            // Let concurrent readers pile up behind the first fetch.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            Ok(bytes::Bytes::from(value))
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_results_fetch_once_for_concurrent_reads() {
+        let results = Arc::new(HandleResults::<bytes::Bytes>::new());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        results.register(7);
+        let tasks: Vec<_> = (0..16)
+            .map(|_| {
+                let (results, calls) = (Arc::clone(&results), Arc::clone(&calls));
+                tokio::spawn(async move { results.get_or_fetch(7, || counting_fetch(&calls, "data")).await })
+            })
+            .collect();
+        for t in tasks {
+            assert_eq!(t.await.unwrap().unwrap().unwrap(), "data");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // Later reads keep using the snapshot.
+        let again = results.get_or_fetch(7, || counting_fetch(&calls, "newer")).await;
+        assert_eq!(again.unwrap().unwrap(), "data");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn handle_results_are_per_handle() {
+        let results = HandleResults::<bytes::Bytes>::new();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        results.register(1);
+        results.register(2);
+        let a = results.get_or_fetch(1, || counting_fetch(&calls, "first")).await;
+        let b = results.get_or_fetch(2, || counting_fetch(&calls, "second")).await;
+        assert_eq!(a.unwrap().unwrap(), "first");
+        assert_eq!(b.unwrap().unwrap(), "second");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // Release, then a new open (new handle) fetches fresh data.
+        assert!(results.release(1));
+        assert!(!results.release(1));
+        results.register(3);
+        let c = results.get_or_fetch(3, || counting_fetch(&calls, "third")).await;
+        assert_eq!(c.unwrap().unwrap(), "third");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn handle_results_unknown_handle_is_none() {
+        let results = HandleResults::<bytes::Bytes>::new();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        assert!(results
+            .get_or_fetch(10, || counting_fetch(&calls, "x"))
+            .await
+            .is_none());
+        results.register(5);
+        assert!(results.release(5));
+        assert!(results
+            .get_or_fetch(5, || counting_fetch(&calls, "x"))
+            .await
+            .is_none());
+        results.register(6);
+        results.clear();
+        assert!(results
+            .get_or_fetch(6, || counting_fetch(&calls, "x"))
+            .await
+            .is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn handle_results_failed_fetch_is_not_stored() {
+        let results = HandleResults::<bytes::Bytes>::new();
+        results.register(1);
+        let failed = results
+            .get_or_fetch(1, || async { Err::<bytes::Bytes, _>("boom".to_string()) })
+            .await;
+        assert_eq!(failed.unwrap().unwrap_err(), "boom");
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ok = results.get_or_fetch(1, || counting_fetch(&calls, "ok")).await;
+        assert_eq!(ok.unwrap().unwrap(), "ok");
+    }
+
+    #[test]
+    fn file_fhs_do_not_collide_with_tail_or_legacy_fh() {
+        assert!(FIRST_FILE_FH > FIRST_TAIL_FH + (u32::MAX as u64) / 2);
+        assert!(FIRST_FILE_FH > 10);
     }
 }

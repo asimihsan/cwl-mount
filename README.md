@@ -140,6 +140,40 @@ grep --line-buffered ERROR /tmp/foo/tail
   `stream-logs.us-west-2.amazonaws.com`). Make sure that host is reachable from your network or VPC
   endpoint configuration.
 
+### Bypassing the cache: `nocache`
+
+`<mount>/nocache/` mirrors the normal time tree (`<mount>/nocache/<yyyy>/<mm>/<dd>/<HH-MM>`). Reading a minute
+file there always fetches fresh data from CloudWatch Logs. The root listing is the years, then `nocache`, then
+`tail`. `tail` exists only at the root, not under `nocache`.
+
+```sh
+cat /tmp/foo/2023/12/04/00-07          # may be served from the cache
+cat /tmp/foo/nocache/2023/12/04/00-07  # always asks CloudWatch Logs
+```
+
+* **The cache** is an in-process LRU (about one hour's worth of minute files) of the formatted output for a
+  minute range. A range is only cached if it ended more than 5 minutes ago, so recent minutes are always
+  fetched fresh. The cache is not shared between mounts and is lost when `cwl-mount` exits.
+* **When to use `nocache`:** CloudWatch Logs can ingest events late. If a minute older than 5 minutes was read
+  before those events arrived, the normal path keeps returning the first result while it stays in the cache.
+  Read the same file under `nocache` to see the current data. `nocache` reads neither read from nor write to
+  the cache.
+* **Cost and snapshots:** every **open** of a file under `nocache` is one CloudWatch Logs API call (subject
+  to the API TPS limit and pricing), no matter how many `read` calls it takes to deliver the output. The
+  fetch happens at the first read of the handle. Each open handle shows a consistent snapshot taken at that
+  first read; holding a handle open does not refresh it, so close and re-open the file (or run `cat` again)
+  to see newer data. Different opens never share data. The same per-open snapshot applies to the normal
+  tree, where the fetch can be served from the cache. Every open handle keeps its fetched snapshot (the
+  full formatted output of that minute range) in memory until it is closed; there is no cap on the number
+  of handles or on total bytes. On the cached path the snapshot may share a buffer with an LRU cache entry,
+  so it can keep an evicted entry alive until the handle is closed. Avoid holding many handles to large
+  minutes open. Don't point recursive tools (`grep -r`, `find`) at
+  `nocache` unless you want that many API calls.
+* **Memory/startup:** `nocache` shares its nodes with the normal tree, so it adds no startup time or memory.
+  Inodes under `nocache` are the normal inode with bit 62 set. That is fine on 64-bit systems; 32-bit
+  userland built without large file support (`_FILE_OFFSET_BITS=64`) may get `EOVERFLOW` from `stat` (and
+  `ls -i`) on these entries.
+
 ### Docker, for any OS
 
 Since `cwl-mount` requires FUSE it will not work out of the box on Windows. You can instead use a [Docker
